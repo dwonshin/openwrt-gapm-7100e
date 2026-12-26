@@ -31,7 +31,7 @@ Patches, tools and notes to run OpenWrt with Linux 6.18 on the Mercury GAPM-7100
 
 - A Raspberry Pi with serial port and Ethernet. The tools were written for it and use its `pinctrl` command.
 - Three wires, a multimeter, a screwdriver
-- A Linux machine to build OpenWrt
+- The two files of the [test release](https://github.com/dwonshin/openwrt-gapm-7100e/releases), or a Linux machine to build them
 - A router you can afford to lose
 
 ## Steps
@@ -66,7 +66,7 @@ Results in `bin/targets/realtek/rtl8198c/`:
 | `…gapm-7100e-installer-initramfs-kernel.bin` | Starts from RAM, writes nothing by itself. For the first installation |
 | `…gapm-7100e-squashfs-sysupgrade.tar` | The system for slot 2, and later updates |
 
-The four patches give, apart from comments, the source tree of the coming test release, built in an existing build folder. The firmware built from it has run on the author's router since 2026-12-25. There is no ready-made firmware here yet. It is planned as a test release.
+The four patches give, apart from comments, the source tree of the test release, built in an existing build folder. The firmware built from it has run on the author's router since 2026-12-25. Ready-made files are under [Releases](https://github.com/dwonshin/openwrt-gapm-7100e/releases). A full build from a fresh clone with the recipe above has not been finished yet.
 
 ## Good to know
 

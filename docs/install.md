@@ -8,6 +8,8 @@ Do every step in an empty folder on the Pi. `T` is the `tools` folder of this re
 T=~/openwrt-gapm-7100e/tools
 ```
 
+`INSTALLER.bin` and `SYSUPGRADE.tar` below are the two files of the [release](https://github.com/dwonshin/openwrt-gapm-7100e/releases), or of your own build. Check them with its `sha256sums`.
+
 > The first installation on the author's router was made with earlier forms of these tools, pinned to that router. The general forms here pass the simulations, but nobody has used them on hardware yet.
 
 ## 1. Get the loader prompt

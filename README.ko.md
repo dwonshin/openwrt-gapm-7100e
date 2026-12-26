@@ -25,7 +25,7 @@
 
 - 시리얼 포트와 이더넷이 있는 라즈베리 파이
 - 전선 세 가닥, 멀티미터, 드라이버
-- OpenWrt를 빌드할 리눅스 컴퓨터
+- [시험판](https://github.com/dwonshin/openwrt-gapm-7100e/releases) 파일 두 개. 직접 빌드하려면 리눅스 컴퓨터
 - 망가져도 괜찮은 GAPM-7100E
 
 ## 순서
@@ -36,7 +36,7 @@
 2. [플래시 백업, 램에서 시험 부팅, 설치](docs/install.md): 설명서와 다른 결과가 나오면 거기서 멈추세요.
 3. 필요하면 [무선 브리지로 쓰기](docs/bridge.md)
 
-플래시 구조와 순정 부트로더 명령은 [docs/flash-and-loader.md](docs/flash-and-loader.md)에, 빌드 방법은 [영어 README](README.md#build)에 있습니다. 바로 쓸 수 있는 펌웨어 파일은 아직 없습니다. 시험판으로 낼 계획입니다. 이 소스로 만든 펌웨어가 2026년 12월 25일부터 제 공유기에서 돌고 있습니다.
+플래시 구조와 순정 부트로더 명령은 [docs/flash-and-loader.md](docs/flash-and-loader.md)에, 빌드 방법은 [영어 README](README.md#build)에 있습니다. 펌웨어 파일은 [Releases](https://github.com/dwonshin/openwrt-gapm-7100e/releases)에 **시험판**으로 있습니다. 이 소스로 만든 펌웨어가 2026년 12월 25일부터 제 공유기에서 돌고 있습니다.
 
 ## 알아 둘 것
 
