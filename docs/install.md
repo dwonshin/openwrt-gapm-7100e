@@ -30,10 +30,9 @@ It reads all 32 MiB twice and compares. Keep the two files private and in two pl
 
 ```bash
 python3 $T/make_baseline.py backup/full-1.bin backup/full-2.bin > base.sums
-python3 $T/power_plans.py backup/full-1.bin plans
 ```
 
-If one of them refuses, your router differs from the author's. **Do not go on.** A router that starts from slot 2 (`FS2` in the boot log) is refused as well.
+If it refuses, your router differs from the author's. **Do not go on.** A router that starts from slot 2 (`FS2` in the boot log) is refused as well.
 
 ## 3. Start the installer from RAM
 
@@ -90,15 +89,15 @@ python3 $T/slot2_start.py load kernel.bin
 python3 $T/slot2_start.py jump
 ```
 
-Unplug the cable before `jump`, as in step 3. OpenWrt now runs from flash and creates its settings area. Copy the power plans, then restart by hand once more to see that the settings survive:
+Unplug the cable before `jump`, as in step 3. OpenWrt now runs from flash and creates its settings area. See whether both radios are ready:
 
 ```bash
-ssh root@192.168.77.1 mkdir -p /etc/gapm
-scp -O plans/plan-2g plans/plan-5g root@192.168.77.1:/etc/gapm/
-ssh root@192.168.77.1 /etc/init.d/gapm-board start
+ssh root@192.168.77.1 'logread | grep gapm-board'
 ```
 
-Set a password, your country and the Wi-Fi at `http://192.168.77.1`.
+Expected: `2g: ready` and `5g: ready`. Restart by hand once more to see that your settings survive.
+
+Set a password, your country (both radios) and the Wi-Fi at `http://192.168.77.1`.
 
 ## 6. Make OpenWrt the default
 

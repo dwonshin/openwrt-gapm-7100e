@@ -66,12 +66,12 @@ Results in `bin/targets/realtek/rtl8198c/`:
 | `…gapm-7100e-installer-initramfs-kernel.bin` | Starts from RAM, writes nothing by itself. For the first installation |
 | `…gapm-7100e-squashfs-sysupgrade.tar` | The system for slot 2, and later updates |
 
-The four patches give, apart from comments, exactly the source tree of the firmware that runs on the author's router. That firmware was built in an existing build folder. There is no ready-made firmware here yet. It is planned as a test release.
+The four patches give, apart from comments, the source tree of the coming test release, built in an existing build folder. There is no ready-made firmware here yet. It is planned as a test release.
 
 ## Good to know
 
-- **The radios start locked.** They send only after the power values from the factory data of *your* router are loaded. `tools/power_plans.py` makes them from your backup.
-- The country is preset to US. Set your own country in the Wi-Fi settings.
+- **The radios start locked.** At every start the router computes the power values from its own factory data and unlocks the radios. If the data is missing or damaged, they stay locked.
+- **Choose your country** in the wireless settings, for both radios. Nothing is preset, and without it 5 GHz may not start.
 - Default address: `192.168.77.1`. No password at first, Wi-Fi off, like plain OpenWrt.
 
 ## Patches
@@ -81,7 +81,7 @@ The four patches give, apart from comments, exactly the source tree of the firmw
 | `patches/0001` | Board: device tree, flash driver that can only write slot 2, SPI and PCIe fixes, image format |
 | `patches/0002` | 5 GHz: `rtw88` for this board, power plan, transmit lock |
 | `patches/0003` | 2.4 GHz: `rtl8192ee` on a big endian CPU, power plan, transmit lock, bug fixes |
-| `patches/0004` | `sysupgrade` for slot 2, board setup at start |
+| `patches/0004` | `sysupgrade` for slot 2, board setup at start, power values from the unit's own flash |
 | `upstream/` | Three fixes for `rtl8192ee`, sent to the Linux developers on 2026-12-25. **Sent, not accepted.** One bug has been in Linux since 2015: the last received frame waited until another one arrived |
 
 ## Tests

@@ -5,7 +5,7 @@
 
 usage: power_plans.py BACKUP.BIN OUTDIR     writes OUTDIR/plan-2g and OUTDIR/plan-5g
 
-They belong to /etc/gapm/ on the same router. Without them its radios stay locked.
+An image of this project computes them itself; a file in /etc/gapm/ replaces them.
 The values are computed like the stock driver, without its positive offsets per rate.
 Plans are unit data: never use those of another router, and keep them private.
 It exits with an error, writing nothing, if anything looks wrong.

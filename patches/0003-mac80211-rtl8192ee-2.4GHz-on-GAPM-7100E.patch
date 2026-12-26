@@ -1,12 +1,12 @@
 diff --git a/package/kernel/mac80211/patches/rtl/107-rtl8198c-rtlwifi-32bit-mmio.patch b/package/kernel/mac80211/patches/rtl/107-rtl8198c-rtlwifi-32bit-mmio.patch
 new file mode 100644
-index 0000000000..9adcbf65bc
+index 0000000000..86ecba5497
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/rtl/107-rtl8198c-rtlwifi-32bit-mmio.patch
 @@ -0,0 +1,68 @@
 +Subject: [PATCH] wifi: rtlwifi: 32-bit register access on RTL8198C
 +
-+DRAFT, compile-tested only. Same workaround as 100-rtl8198c-32bit-mmio.patch
++Same workaround as 100-rtl8198c-32bit-mmio.patch
 +does for rtw88: build 8 and 16-bit accesses from 32-bit ones.
 +
 +Author: Dongwon Shin
@@ -74,13 +74,13 @@ index 0000000000..9adcbf65bc
 + static inline void pci_write32_async(struct rtl_priv *rtlpriv,
 diff --git a/package/kernel/mac80211/patches/rtl/120-rtlwifi-8192ee-big-endian-32bit-fixes.patch b/package/kernel/mac80211/patches/rtl/120-rtlwifi-8192ee-big-endian-32bit-fixes.patch
 new file mode 100644
-index 0000000000..1be1a1a353
+index 0000000000..889672df13
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/rtl/120-rtlwifi-8192ee-big-endian-32bit-fixes.patch
 @@ -0,0 +1,437 @@
 +Subject: [PATCH] wifi: rtlwifi: 8192ee: fixes for big-endian and 32-bit access
 +
-+DRAFT, compile-tested only, for the RTL8192ER on an RTL8198C.
++For the RTL8192ER on an RTL8198C.
 +
 +- efuse: read with one 32-bit write that has bit 31 clear, and make every
 +  way to program the efuse a no-op on this SoC
@@ -517,13 +517,13 @@ index 0000000000..1be1a1a353
 + 	u8 rxsc:2;
 diff --git a/package/kernel/mac80211/patches/rtl/121-rtlwifi-8192ee-gapm-7100e-board.patch b/package/kernel/mac80211/patches/rtl/121-rtlwifi-8192ee-gapm-7100e-board.patch
 new file mode 100644
-index 0000000000..1b565a643c
+index 0000000000..c00aec574f
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/rtl/121-rtlwifi-8192ee-gapm-7100e-board.patch
 @@ -0,0 +1,1149 @@
 +Subject: [PATCH] wifi: rtlwifi: 8192ee: support the GAPM-7100E board, RX only
 +
-+DRAFT, compile-tested only. The RTL8192ER of the Mercury GAPM-7100E has an
++The RTL8192ER of the Mercury GAPM-7100E has an
 +empty efuse. Take fixed board settings instead: two antennas, no Bluetooth,
 +no ASPM, MSI or power save, random MAC address, 20 MHz on channels 1 to 11.
 +Both paths have an external PA and LNA; load the BB, RF and AGC tables and the
@@ -1672,13 +1672,13 @@ index 0000000000..1b565a643c
 + 	 */
 diff --git a/package/kernel/mac80211/patches/rtl/122-rtlwifi-8192ee-gapm-7100e-tx-arm.patch b/package/kernel/mac80211/patches/rtl/122-rtlwifi-8192ee-gapm-7100e-tx-arm.patch
 new file mode 100644
-index 0000000000..1c9d435f39
+index 0000000000..d8963a70b0
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/rtl/122-rtlwifi-8192ee-gapm-7100e-tx-arm.patch
 @@ -0,0 +1,591 @@
 +Subject: [PATCH] wifi: rtlwifi: 8192ee: transmit build for the GAPM-7100E
 +
-+DRAFT, compile-tested only. The transmitter still starts locked. Writing 1 to
++The transmitter still starts locked. Writing 1 to
 +debugfs tx_arm opens it, only on this board, with a power plan loaded through
 +tx_plan and while the radio is off. The plan holds the factory indexes as
 +upper limits; no thermal tracking. The IQ calibration is the one of the vendor
@@ -2269,13 +2269,13 @@ index 0000000000..1c9d435f39
 ++#endif
 diff --git a/package/kernel/mac80211/patches/rtl/123-rtlwifi-8192ee-gapm-7100e-regs.patch b/package/kernel/mac80211/patches/rtl/123-rtlwifi-8192ee-gapm-7100e-regs.patch
 new file mode 100644
-index 0000000000..20771855e6
+index 0000000000..4caaab5ade
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/rtl/123-rtlwifi-8192ee-gapm-7100e-regs.patch
 @@ -0,0 +1,66 @@
 +Subject: [PATCH] wifi: rtlwifi: 8192ee: show registers of the GAPM-7100E board
 +
-+DRAFT. Read-only debugfs file "regs", to check the TX lock, the power indexes
++Read-only debugfs file "regs", to check the TX lock, the power indexes
 +and the board pins on the running router. It cannot change anything.
 +
 +Author: Dongwon Shin
@@ -2341,13 +2341,13 @@ index 0000000000..20771855e6
 + }
 diff --git a/package/kernel/mac80211/patches/rtl/124-rtlwifi-8192ee-gapm-7100e-clock-rxfilter.patch b/package/kernel/mac80211/patches/rtl/124-rtlwifi-8192ee-gapm-7100e-clock-rxfilter.patch
 new file mode 100644
-index 0000000000..379ff5ed60
+index 0000000000..99a11c49e8
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/rtl/124-rtlwifi-8192ee-gapm-7100e-clock-rxfilter.patch
 @@ -0,0 +1,63 @@
 +Subject: [PATCH] wifi: rtlwifi: 8192ee: clock and RX filter of the GAPM-7100E
 +
-+DRAFT. Mainline sets the AFE for a 40 MHz crystal (0x28 = 0x83). The vendor
++Mainline sets the AFE for a 40 MHz crystal (0x28 = 0x83). The vendor
 +driver writes 0x28 = 0x05 on this board. With the mainline value the chip
 +clock ran at 0.796 of its nominal rate and no frame was decoded.
 +The RX filter maps 0 and 1 are zero after power-on and mainline does not set

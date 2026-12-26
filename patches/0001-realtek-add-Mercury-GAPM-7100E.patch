@@ -24,7 +24,7 @@ index 0000000000..8537396fb1
 + * Copyright (C) 2026 Dongwon Shin
 + * Written with AI assistance: code by Claude (Anthropic).
 + *
-+ * DRAFT for the Mercury GAPM-7100E, installer started from RAM. The flash
++ * For the Mercury GAPM-7100E, installer started from RAM. The flash
 + * driver keeps writes locked until slot2_write is set.
 + * CPU, memory, UART, wired Ethernet and PCIe (Wi-Fi). No USB.
 + *
@@ -103,7 +103,7 @@ index 0000000000..b9d2921c27
 + * Copyright (C) 2026 Dongwon Shin
 + * Written with AI assistance: code by Claude (Anthropic).
 + *
-+ * DRAFT for the Mercury GAPM-7100E, installed in flash slot 2.
++ * For the Mercury GAPM-7100E, installed in flash slot 2.
 + * CPU, memory, UART, wired Ethernet and PCIe (Wi-Fi). No USB.
 + *
 + * PCIe uses the SoC defaults. The reset lines and the common PHY values in
@@ -919,22 +919,23 @@ index 0000000000..13fa7be80b
 +if __name__ == "__main__":
 +    main()
 diff --git a/target/linux/realtek/image/rtl8198c.mk b/target/linux/realtek/image/rtl8198c.mk
-index d16fff9ebb..a3d56df962 100644
+index d16fff9ebb..2ff9cad3be 100644
 --- a/target/linux/realtek/image/rtl8198c.mk
 +++ b/target/linux/realtek/image/rtl8198c.mk
-@@ -18,3 +18,38 @@ define Device/askey_ap5100w
+@@ -18,3 +18,39 @@ define Device/askey_ap5100w
  endef
  
  TARGET_DEVICES += askey_ap5100w
 +
-+# RAM-only test draft: initramfs image, no flash images and no cvimg header.
++# Common to the system for flash slot 2 and the installer that runs from RAM
 +define Device/mercury_gapm-7100e-common
 +  LOADADDR := 0x80100000
 +  SOC := rtl8198c
 +  DEVICE_VENDOR := Mercury
 +  DEVICE_MODEL := GAPM-7100E
 +  RTL8198C_MEMSIZE := 134217728
-+  DEVICE_PACKAGES := kmod-rtw88-8814ae kmod-rtl8192ee iw wpad-basic-mbedtls dnsmasq luci
++  DEVICE_PACKAGES := kmod-rtw88-8814ae kmod-rtl8192ee iw wpad-basic-mbedtls dnsmasq luci \
++	relayd luci-proto-relay
 +  KERNEL := kernel-bin | append-dtb | rt-compress-mips32 | rt-loader-rtl8198c
 +  IMAGES :=
 +endef

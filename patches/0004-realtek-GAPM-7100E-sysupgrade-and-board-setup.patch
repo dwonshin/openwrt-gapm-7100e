@@ -139,32 +139,61 @@ index 0000000000..1aa48b6a8e
 +	fi
 +	return 1
 +}
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/hotplug.d/iface/99-gapm-relay b/target/linux/realtek/rtl8198c/base-files/etc/hotplug.d/iface/99-gapm-relay
+new file mode 100755
+index 0000000000..416d62312e
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/hotplug.d/iface/99-gapm-relay
+@@ -0,0 +1,18 @@
++#!/bin/sh
++# Keep the relay bridge on the address the home router really gave us.
++# relayd answers for network.stabridge.ipaddr; a different value there makes
++# the router unreachable from the home network.
++# Written by Claude for the GAPM-7100E (Claude, for Dongwon Shin).
++[ "$ACTION" = "ifup" ] && [ "$INTERFACE" = "wwan" ] || exit 0
++[ "$(uci -q get network.stabridge.proto)" = "relay" ] || exit 0
++
++. /lib/functions/network.sh
++network_flush_cache
++network_get_ipaddr addr wwan
++[ -n "$addr" ] || exit 0
++[ "$addr" = "$(uci -q get network.stabridge.ipaddr)" ] && exit 0
++
++logger -t gapm-relay "home address is $addr now, moving the bridge to it"
++uci set network.stabridge.ipaddr="$addr"
++uci commit network
++/etc/init.d/relayd restart
 diff --git a/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-board b/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-board
 new file mode 100755
-index 0000000000..a1596e2a1c
+index 0000000000..e5eb799fa2
 --- /dev/null
 +++ b/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-board
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,98 @@
 +#!/bin/sh /etc/rc.common
 +# Copyright (C) 2026 Dongwon Shin
 +# Written with AI assistance: code by Claude (Anthropic).
 +#
 +# GAPM-7100E: prepares the radios and addresses before the network starts.
-+# - loads the factory power plan of this unit and lifts the transmit lock, so
-+#   that Wi-Fi works once it is switched on in the normal settings
-+# - fills in the unit's own MAC addresses and the country, only where unset
++# - computes the power plan of this unit from the factory data in its flash,
++#   loads it and lifts the transmit lock, so that Wi-Fi works once it is
++#   switched on in the normal settings
++# - fills in the unit's own MAC addresses, only where unset
 +# Wi-Fi itself stays off until the owner turns it on, as in stock OpenWrt.
-+# The plans are private to the unit: /etc/gapm/plan-2g and /etc/gapm/plan-5g.
++# The country is the owner's choice: nothing is preset.
++# A file /etc/gapm/plan-2g or /etc/gapm/plan-5g replaces the computed plan.
 +
 +START=19
 +
 +DBG=/sys/kernel/debug/ieee80211
 +say() { logger -s -t gapm-board "$*"; }
 +
++# Number of the read-only device that shows the whole flash
++flash() { sed -n 's/^mtd\([0-9]*\): 02000000 [0-9a-f]* "stock-flash"$/\1/p' /proc/mtd; }
++
 +# mac OFFSET: address from the stock settings record, read only
 +mac() {
 +	local n m
-+	n=$(sed -n 's/^mtd\([0-9]*\): 02000000 [0-9a-f]* "stock-flash"$/\1/p' /proc/mtd)
++	n=$(flash)
 +	[ -n "$n" ] || return 1
 +	[ "$(dd if=/dev/mtd${n}ro bs=1 skip=131072 count=4 2>/dev/null)" = H601 ] || return 1
 +	m=$(dd if=/dev/mtd${n}ro bs=1 skip=$((131072 + $1)) count=6 2>/dev/null | hexdump -v -e '5/1 "%02x:" 1/1 "%02x"')
@@ -188,9 +217,17 @@ index 0000000000..a1596e2a1c
 +
 +section() { uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.path='.*$1.*/\1/p" | head -n 1; }
 +
++# plan NAME: one line for the driver
++plan() {
++	local n
++	[ ! -s "/etc/gapm/plan-$1" ] || { cat "/etc/gapm/plan-$1"; return; }
++	n=$(flash)
++	[ -n "$n" ] && ucode /usr/libexec/gapm-plans.uc "/dev/mtd${n}ro" "$1"
++}
++
 +# radio NAME PCI-PATH PLAN-GLOB MAC-OFFSET
 +radio() {
-+	local s d n=0
++	local s d p n=0
 +	while :; do
 +		s=$(section "$2"); d=
 +		for d in $3; do [ -e "$d" ] && break; d=; done
@@ -199,20 +236,21 @@ index 0000000000..a1596e2a1c
 +		[ $n -lt 20 ] || { say "$1: radio not found"; return 1; }
 +		sleep 1
 +	done
-+	fill "wireless.$s.country" US
++	uci -q get "wireless.$s.country" >/dev/null || say "$1: no country set, choose yours in the wireless settings"
 +	fill "wireless.default_$s.macaddr" "$(mac "$4")"
 +	if ! grep -q '^lock on' "$d"; then
 +		say "$1: already prepared"
 +		return 0
 +	fi
-+	[ -s "/etc/gapm/plan-$1" ] || { say "$1: no power plan, radio stays locked"; return 1; }
-+	cat "/etc/gapm/plan-$1" > "$d" && echo 1 > "${d%plan}arm" ||
++	p=$(plan "$1") && [ -n "$p" ] || { say "$1: no power plan, radio stays locked"; return 1; }
++	echo "$p" > "$d" && echo 1 > "${d%plan}arm" ||
 +		{ say "$1: driver refused the power plan, radio stays locked"; return 1; }
 +	say "$1: ready"
 +}
 +
 +start() {
 +	local b
++	[ "$(cat /tmp/sysinfo/board_name)" = mercury,gapm-7100e ] || return 0
 +	b=$(uci -q show network | sed -n "s/^network\.\(.*\)\.name='br-lan'$/\1/p" | head -n 1)
 +	[ -n "$b" ] && fill "network.$b.macaddr" "$(mac 7)"
 +	if ! uci -q show network | grep -q "\.name='eth0'$"; then
@@ -236,3 +274,103 @@ index 0000000000..4f8a8d2af7
 +++ b/target/linux/realtek/rtl8198c/base-files/lib/upgrade/keep.d/gapm-board
 @@ -0,0 +1 @@
 +/etc/gapm/
+diff --git a/target/linux/realtek/rtl8198c/base-files/usr/libexec/gapm-plans.uc b/target/linux/realtek/rtl8198c/base-files/usr/libexec/gapm-plans.uc
+new file mode 100755
+index 0000000000..e2e71b8f27
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/usr/libexec/gapm-plans.uc
+@@ -0,0 +1,94 @@
++#!/usr/bin/env ucode
++// SPDX-License-Identifier: GPL-2.0-only
++// Copyright (C) 2026 Dongwon Shin
++// Written with AI assistance: code by Claude (Anthropic).
++//
++// GAPM-7100E: transmit power plan of one radio from the factory data in the
++// flash of this unit, computed like the stock driver, without its positive
++// offsets per rate. Only reads. Prints nothing if anything looks wrong.
++//
++// usage: gapm-plans.uc FLASH 2g|5g
++
++import { open } from 'fs';
++
++const BLOCK = 0x20000, SIZE = 5006;	// H601 block and its payload length
++
++function fail(why) {
++	warn(`gapm-plans: ${why}\n`);
++	exit(1);
++}
++
++let f = open(ARGV[0] ?? '', 'r');
++if (!f || !f.seek(BLOCK))
++	fail('cannot open the flash');
++let d = f.read(6 + SIZE);
++f.close();
++
++if (length(d) != 6 + SIZE || substr(d, 0, 4) != 'H601')
++	fail('no factory data');
++if (ord(d, 4) * 256 + ord(d, 5) != SIZE)
++	fail('factory data has another length');
++let sum = 0;
++for (let i = 0; i < SIZE; i++)
++	sum += ord(d, 6 + i);
++if (sum & 0xff)
++	fail('factory data has a bad checksum');
++
++function in_range(values, max) {
++	for (let v in values)
++		if (v < 10 || v > max)
++			return false;
++	return true;
++}
++
++// 5 GHz: one byte per path (B, C) and channel number
++function plan_5g() {
++	const R = 0x13, B = 163 + 196, C = 163 + 1941;
++	let words = [ 'backoff=0' ];
++	for (let ch in [ 36, 40, 44, 48 ]) {
++		let v = [ ord(d, R + B + ch - 1), ord(d, R + C + ch - 1) ];
++		if (!in_range(v, 45))
++			fail(`5 GHz channel ${ch}: missing or implausible`);
++		push(words, `${ch}=${join(',', v)}`);
++	}
++	return join(' ', words);
++}
++
++// Signed low (path A) or high (path B) half of a byte
++function nibble(v, path) {
++	let n = (v >> (4 * path)) & 15;
++	return (n & 8) ? n - 16 : n;
++}
++
++// 2.4 GHz: 14 bytes per table; HT20 is the lower of one and two streams
++function plan_2g() {
++	const R = 0x9d3, CCK = [ 48, 62 ], HT40 = [ 76, 90 ], D_2S = 104,
++	      D_HT20 = 118, D_OFDM = 132, XCAP = 149;
++	let xcap = ord(d, R + XCAP);
++	if (xcap < 1 || xcap > 62)
++		fail('2.4 GHz: crystal trim missing');
++	let words = [ 'backoff=0', `xcap=${xcap}` ];
++	for (let i = 0; i < 11; i++) {
++		let cck = [], ofdm = [], ht = [];
++		for (let p = 0; p < 2; p++) {
++			let base = ord(d, R + HT40[p] + i);
++			let one = base + nibble(ord(d, R + D_HT20 + i), p);
++			let two = one + nibble(ord(d, R + D_2S + i), p);
++			push(cck, ord(d, R + CCK[p] + i));
++			push(ofdm, base + nibble(ord(d, R + D_OFDM + i), p));
++			push(ht, two < one ? two : one);
++		}
++		let v = [ ...cck, ...ofdm, ...ht ];
++		if (!in_range(v, 63))
++			fail(`2.4 GHz channel ${i + 1}: missing or implausible`);
++		push(words, `${i + 1}=${join(',', v)}`);
++	}
++	return join(' ', words);
++}
++
++if (ARGV[1] == '2g')
++	print(plan_2g(), '\n');
++else if (ARGV[1] == '5g')
++	print(plan_5g(), '\n');
++else
++	fail('usage: gapm-plans.uc FLASH 2g|5g');

@@ -19,13 +19,13 @@ index c73909cda4..b7894a80ea 100644
  	$(INSTALL_DIR) $(1)/lib/firmware/rtlwifi
 diff --git a/package/kernel/mac80211/patches/rtl/106-rtw88-8814a-board-overrides-rfe4.patch b/package/kernel/mac80211/patches/rtl/106-rtw88-8814a-board-overrides-rfe4.patch
 new file mode 100644
-index 0000000000..4bda02d876
+index 0000000000..d43b0b745a
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/rtl/106-rtw88-8814a-board-overrides-rfe4.patch
 @@ -0,0 +1,222 @@
 +Subject: [PATCH] wifi: rtw88: 8814a: RFE type 4 and board overrides
 +
-+DRAFT for the Mercury GAPM-7100E. Its RTL8814AR has an empty efuse, uses
++For the Mercury GAPM-7100E. Its RTL8814AR has an empty efuse, uses
 +RFE type 4 and has two antennas, on paths B and C.
 +
 +Author: Dongwon Shin
@@ -247,13 +247,13 @@ index 0000000000..4bda02d876
 + /* rssi in percentage % (dbm = % - 100) */
 diff --git a/package/kernel/mac80211/patches/rtl/108-rtw88-8814a-rx-only-diagnostic.patch b/package/kernel/mac80211/patches/rtl/108-rtw88-8814a-rx-only-diagnostic.patch
 new file mode 100644
-index 0000000000..77158cb48d
+index 0000000000..210f36d1f9
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/rtl/108-rtw88-8814a-rx-only-diagnostic.patch
 @@ -0,0 +1,246 @@
 +Subject: [PATCH] wifi: rtw88: 8814a: receive-only diagnostic lock and fixes
 +
-+DRAFT for the Mercury GAPM-7100E RAM test. The RTL8814A never transmits in
++For the Mercury GAPM-7100E. The RTL8814A never transmits in
 +this build, with or without a device tree property: no AP, passive scans
 +only, frames dropped, queues held, no IQK and lowest power index. debugfs
 +files that can write registers or send firmware commands are not created.
@@ -499,13 +499,13 @@ index 0000000000..77158cb48d
 + 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, txq->sta, skb);
 diff --git a/package/kernel/mac80211/patches/rtl/109-rtw88-8814a-txplan-locked.patch b/package/kernel/mac80211/patches/rtl/109-rtw88-8814a-txplan-locked.patch
 new file mode 100644
-index 0000000000..33e83d82c4
+index 0000000000..7d8a4a3bce
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/rtl/109-rtw88-8814a-txplan-locked.patch
 @@ -0,0 +1,532 @@
 +Subject: [PATCH] wifi: rtw88: 8814a: TX power plan for the GAPM-7100E, still locked
 +
-+DRAFT for the Mercury GAPM-7100E RAM test. This build cannot transmit: the
++For the Mercury GAPM-7100E. This build cannot transmit: the
 +TX lock has no unlock path. It prepares the values a later build would use.
 +
 +- TX swing 0x16a, as in the stock driver
@@ -1037,13 +1037,13 @@ index 0000000000..33e83d82c4
 ++#endif
 diff --git a/package/kernel/mac80211/patches/rtl/110-rtw88-8814a-tx-arm.patch b/package/kernel/mac80211/patches/rtl/110-rtw88-8814a-tx-arm.patch
 new file mode 100644
-index 0000000000..c92027174f
+index 0000000000..5b5f1736e6
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/rtl/110-rtw88-8814a-tx-arm.patch
 @@ -0,0 +1,298 @@
 +Subject: [PATCH] wifi: rtw88: 8814a: transmit build for the GAPM-7100E
 +
-+DRAFT for the Mercury GAPM-7100E RAM test. The transmitter starts locked.
++For the Mercury GAPM-7100E. The transmitter starts locked.
 +Writing 1 to debugfs tx_arm opens it, only on this board, with the factory
 +power plan loaded and while the radio is off. Frames, beacons and frame
 +templates then pass on channels 36 to 48 at 20 MHz only. No IQ calibration.
@@ -1341,13 +1341,13 @@ index 0000000000..c92027174f
 + 		return 0;
 diff --git a/package/kernel/mac80211/patches/rtl/111-rtw88-8814a-txplan-80mhz.patch b/package/kernel/mac80211/patches/rtl/111-rtw88-8814a-txplan-80mhz.patch
 new file mode 100644
-index 0000000000..9a9c12887a
+index 0000000000..94116ef2fc
 --- /dev/null
 +++ b/package/kernel/mac80211/patches/rtl/111-rtw88-8814a-txplan-80mhz.patch
 @@ -0,0 +1,159 @@
 +Subject: [PATCH] wifi: rtw88: 8814a: GAPM-7100E, 40 and 80 MHz in the power plan
 +
-+DRAFT. A wide channel uses the lowest factory value of the 20 MHz channels it
++A wide channel uses the lowest factory value of the 20 MHz channels it
 +covers. Still channels 36 to 48 only.
 +
 +Author: Dongwon Shin
