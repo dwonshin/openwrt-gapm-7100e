@@ -42,3 +42,20 @@ pinctrl set 14 ip pn
 ```bash
 sudo ip addr add 192.168.77.2/24 dev eth0
 ```
+
+## LEDs
+
+Eight LEDs in a row and a ring for WPS. The colours were read on one router while the pins were switched.
+
+| LED | Colour | Stock pin | Linux GPIO | Lit when |
+|---|---|---|---|---|
+| Power | red | 38 | `gpio1` 30 | pin low |
+| Internet | blue | 35 | `gpio1` 27 | pin high, and the switch sees a link |
+| 2.4 | green | 63 | `gpio1` 7 | pin low |
+| 5 | green | 16 | `gpio0` 8 | pin low |
+| LAN 1, 2, 3, 4 | blue | 37, 42, 40, 46 | `gpio1` 29, 18, 16, 22 | pin high, and the switch sees a link |
+| WPS ring | green | 44 | `gpio1` 20 | pin low |
+
+- The stock firmware and Linux count the pins differently: within each group of 32, the four blocks of 8 are in reverse order. Stock pin 38 is number 6 of the second group: block 0, bit 6. In Linux that is 8 × (3 − 0) + 6 = line 30 of `gpio1`.
+- Which of the pins 35, 37, 42 and 46 belongs to which port comes from the order in the stock firmware. It fits everything seen, but was not tested pin by pin.
+- The other side of the port LEDs, stock pins 10 to 14, belongs to the switch. Leave them alone.

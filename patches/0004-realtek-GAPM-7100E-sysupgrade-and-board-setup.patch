@@ -165,10 +165,10 @@ index 0000000000..416d62312e
 +/etc/init.d/relayd restart
 diff --git a/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-board b/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-board
 new file mode 100755
-index 0000000000..e5eb799fa2
+index 0000000000..e0cfd3e4c9
 --- /dev/null
 +++ b/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-board
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,108 @@
 +#!/bin/sh /etc/rc.common
 +# Copyright (C) 2026 Dongwon Shin
 +# Written with AI assistance: code by Claude (Anthropic).
@@ -178,6 +178,7 @@ index 0000000000..e5eb799fa2
 +#   loads it and lifts the transmit lock, so that Wi-Fi works once it is
 +#   switched on in the normal settings
 +# - fills in the unit's own MAC addresses, only where unset
++# - lights the 2.4 and 5 LEDs while their radio is on
 +# Wi-Fi itself stays off until the owner turns it on, as in stock OpenWrt.
 +# The country is the owner's choice: nothing is preset.
 +# A file /etc/gapm/plan-2g or /etc/gapm/plan-5g replaces the computed plan.
@@ -225,6 +226,14 @@ index 0000000000..e5eb799fa2
 +	[ -n "$n" ] && ucode /usr/libexec/gapm-plans.uc "/dev/mtd${n}ro" "$1"
 +}
 +
++# led NAME DEBUGFS-PATH: light follows the radio; the LED settings come later
++led() {
++	local l p
++	l="/sys/class/leds/green:wlan-${1%g}ghz/trigger"
++	p=${2#"$DBG/"}
++	[ ! -e "$l" ] || echo "${p%%/*}radio" > "$l"
++}
++
 +# radio NAME PCI-PATH PLAN-GLOB MAC-OFFSET
 +radio() {
 +	local s d p n=0
@@ -236,6 +245,7 @@ index 0000000000..e5eb799fa2
 +		[ $n -lt 20 ] || { say "$1: radio not found"; return 1; }
 +		sleep 1
 +	done
++	led "$1" "$d"
 +	uci -q get "wireless.$s.country" >/dev/null || say "$1: no country set, choose yours in the wireless settings"
 +	fill "wireless.default_$s.macaddr" "$(mac "$4")"
 +	if ! grep -q '^lock on' "$d"; then

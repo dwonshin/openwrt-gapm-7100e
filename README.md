@@ -18,6 +18,7 @@ Patches, tools and notes to run OpenWrt with Linux 6.18 on the Mercury GAPM-7100
 | 5 GHz (RTL8814AR) | Yes, as access point **or** client, channels 36 to 48, up to 80 MHz. 194 Mbit/s down through WAN, limited by the CPU |
 | 2.4 GHz (RTL8192ER) | Yes, 20 MHz. About 30 Mbit/s down at 3 m, varies a lot |
 | Wireless bridge | Yes, with `relayd`, see [docs/bridge.md](docs/bridge.md) |
+| LEDs | Yes, since `test-2026-12-26`. The WPS button does nothing yet |
 | Second CPU core | Off (`maxcpus=1`). Do not turn it on: data could be damaged silently. Not tried |
 | USB | Not supported yet |
 
@@ -66,7 +67,7 @@ Results in `bin/targets/realtek/rtl8198c/`:
 | `…gapm-7100e-installer-initramfs-kernel.bin` | Starts from RAM, writes nothing by itself. For the first installation |
 | `…gapm-7100e-squashfs-sysupgrade.tar` | The system for slot 2, and later updates |
 
-The four patches give, apart from comments, the source tree of the test release, built in an existing build folder. The firmware built from it has run on the author's router since 2026-12-25. Ready-made files are under [Releases](https://github.com/dwonshin/openwrt-gapm-7100e/releases). A full build from a fresh clone with the recipe above has not been finished yet.
+The four patches give, apart from comments, the source tree of the test release, built in an existing build folder. The author's router runs it since 2026-12-26. Ready-made files are under [Releases](https://github.com/dwonshin/openwrt-gapm-7100e/releases), changes in the [changelog](CHANGELOG.md). A full build from a fresh clone with this recipe succeeded on 2026-12-26, with the patches as they were shortly before the first test release. It has not been repeated since.
 
 ## Good to know
 

@@ -15,7 +15,7 @@ index fbc71569bf..0ab1ba7f86 100644
  		;;
 diff --git a/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e-installer.dts b/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e-installer.dts
 new file mode 100644
-index 0000000000..8537396fb1
+index 0000000000..0bba9c2885
 --- /dev/null
 +++ b/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e-installer.dts
 @@ -0,0 +1,73 @@
@@ -94,10 +94,10 @@ index 0000000000..8537396fb1
 +};
 diff --git a/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e.dts b/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e.dts
 new file mode 100644
-index 0000000000..b9d2921c27
+index 0000000000..3baeff29a3
 --- /dev/null
 +++ b/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e.dts
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,132 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 +/*
 + * Copyright (C) 2026 Dongwon Shin
@@ -111,6 +111,8 @@ index 0000000000..b9d2921c27
 + */
 +
 +#include "rtl8198c.dtsi"
++
++#include <dt-bindings/leds/common.h>
 +
 +/ {
 +	compatible = "mercury,gapm-7100e", "realtek,rtl8198c-soc";
@@ -133,6 +135,47 @@ index 0000000000..b9d2921c27
 +		bootargs = "console=ttyS0,38400 maxcpus=1";
 +	};
 +
++	aliases {
++		led-boot = &led_power;
++		led-failsafe = &led_power;
++		led-running = &led_power;
++		led-upgrade = &led_power;
++	};
++
++	/*
++	 * Checked on the board, pin by pin. The numbers in the comments are
++	 * those of the stock firmware: it counts the ports of a bank from the
++	 * other end than the gpio driver does.
++	 */
++	leds {
++		compatible = "gpio-leds";
++
++		led_power: led-power {
++			color = <LED_COLOR_ID_RED>;
++			function = LED_FUNCTION_POWER;
++			gpios = <&gpio1 30 GPIO_ACTIVE_LOW>;	/* 38 */
++			default-state = "on";
++		};
++
++		led-wlan-2ghz {
++			color = <LED_COLOR_ID_GREEN>;
++			function = LED_FUNCTION_WLAN_2GHZ;
++			gpios = <&gpio1 7 GPIO_ACTIVE_LOW>;	/* 63 */
++		};
++
++		led-wlan-5ghz {
++			color = <LED_COLOR_ID_GREEN>;
++			function = LED_FUNCTION_WLAN_5GHZ;
++			gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;	/* 16 */
++		};
++
++		led-wps {
++			color = <LED_COLOR_ID_GREEN>;
++			function = LED_FUNCTION_WPS;
++			gpios = <&gpio1 20 GPIO_ACTIVE_LOW>;	/* 44 */
++		};
++	};
++
 +	/* 128 MiB: assumed from one ESMT M15T1G1664A on the board. */
 +	memory@0 {
 +		device_type = "memory";
@@ -147,6 +190,21 @@ index 0000000000..b9d2921c27
 +&eth {
 +	status = "okay";
 +	local-mac-address = [02 71 00 0e 00 00];
++};
++
++/*
++ * The switch lights the blue Internet and LAN 1-4 LEDs by itself, link and
++ * activity, as long as these pins feed them: stock pins 35, 37, 42, 40, 46.
++ */
++&gpio1 {
++	port-leds-hog {
++		gpio-hog;
++		gpios = <27 GPIO_ACTIVE_HIGH>, <29 GPIO_ACTIVE_HIGH>,
++			<18 GPIO_ACTIVE_HIGH>, <16 GPIO_ACTIVE_HIGH>,
++			<22 GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "port-leds";
++	};
 +};
 +
 +&xhci {

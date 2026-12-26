@@ -18,6 +18,7 @@
 | 5GHz (RTL8814AR) | 됩니다. AP와 클라이언트 중 **한 번에 하나만**, 36~48번 채널, 최대 80MHz. WAN을 거친 내려받기 194Mbps, CPU가 한계입니다 |
 | 2.4GHz (RTL8192ER) | 됩니다. 20MHz. 3m 거리에서 내려받기 약 30Mbps, 편차가 큽니다 |
 | 무선 브리지 | `relayd`로 됩니다. [docs/bridge.md](docs/bridge.md) |
+| LED | 됩니다. `test-2026-12-26`부터입니다. WPS 버튼은 아직 아무 일도 하지 않습니다 |
 | 두 번째 CPU 코어 | 꺼 두었습니다(`maxcpus=1`). 데이터가 소리 없이 깨질 수 있으니 켜지 마세요. 시험하지 않았습니다 |
 | USB | 아직 안 됩니다 |
 
@@ -36,7 +37,7 @@
 2. [플래시 백업, 램에서 시험 부팅, 설치](docs/install.md): 설명서와 다른 결과가 나오면 거기서 멈추세요.
 3. 필요하면 [무선 브리지로 쓰기](docs/bridge.md)
 
-플래시 구조와 순정 부트로더 명령은 [docs/flash-and-loader.md](docs/flash-and-loader.md)에, 빌드 방법은 [영어 README](README.md#build)에 있습니다. 펌웨어 파일은 [Releases](https://github.com/dwonshin/openwrt-gapm-7100e/releases)에 **시험판**으로 있습니다. 이 소스로 만든 펌웨어가 2026년 12월 25일부터 제 공유기에서 돌고 있습니다.
+플래시 구조와 순정 부트로더 명령은 [docs/flash-and-loader.md](docs/flash-and-loader.md)에, 빌드 방법은 [영어 README](README.md#build)에 있습니다. 펌웨어 파일은 [Releases](https://github.com/dwonshin/openwrt-gapm-7100e/releases)에 **시험판**으로 있습니다. 바뀐 점은 [변경 기록](CHANGELOG.md#한국어)에 있습니다. 최신 시험판은 2026년 12월 26일부터 제 공유기에서 돌고 있습니다.
 
 ## 알아 둘 것
 
