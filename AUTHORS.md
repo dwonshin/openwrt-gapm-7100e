@@ -10,3 +10,8 @@ AI tools used:
 After those reviews the tools were changed so that they fit any GAPM-7100E, not one router. These changes passed the simulations but were not reviewed again and not run on hardware.
 
 The base is OpenWrt with the RTL8198C port by undisputed-seraphim (Tan Li Boon). Parts that come from OpenWrt, the Linux kernel or Realtek's drivers keep their own authors and licences.
+
+## Where outside values come from
+
+- **Realtek:** the 2.4 GHz register tables (`board_table.c`), the 2.4 GHz IQ calibration and some 5 GHz settings follow Realtek's own Wi-Fi driver `rtl8192cd`. They were read from the kernel in the author's router. The same tables (version 023, 2013-09-10) are in the [public source](https://github.com/cgoder/openwrt_rtk), equal except for a few entries. That driver names GPL-2.0 as its licence.
+- **Flash layout and loader commands:** found by looking at the author's own router. No stock firmware, loader file or part of them is in this repository.

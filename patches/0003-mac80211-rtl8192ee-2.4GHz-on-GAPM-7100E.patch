@@ -588,7 +588,7 @@ index 0000000000..1b565a643c
 +@@ -0,0 +1,231 @@
 ++// SPDX-License-Identifier: GPL-2.0
 ++/*
-++ * Copyright (C) 2026 Dongwon Shin
+++ * Copyright (C) 2026 Dongwon Shin. Settings and IQ calibration follow Realtek's rtl8192cd driver (GPL-2.0).
 ++ * Written with AI assistance: code by Claude (Anthropic).
 ++ */
 ++/*
@@ -856,8 +856,8 @@ index 0000000000..1b565a643c
 +@@ -0,0 +1,542 @@
 ++// SPDX-License-Identifier: GPL-2.0
 ++/*
-++ * Copyright (C) 2026 Dongwon Shin
-++ * Written with AI assistance: code by Claude (Anthropic).
+++ * Table values by Realtek, as in its rtl8192cd driver (GPL-2.0).
+++ * File made for Dongwon Shin, 2026, by Claude (Anthropic).
 ++ */
 ++/*
 ++ * BB, RF and AGC settings of the RTL8192ER for boards with an external PA and
