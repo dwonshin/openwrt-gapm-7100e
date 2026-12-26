@@ -1,0 +1,2824 @@
+diff --git a/package/kernel/mac80211/patches/rtl/107-rtl8198c-rtlwifi-32bit-mmio.patch b/package/kernel/mac80211/patches/rtl/107-rtl8198c-rtlwifi-32bit-mmio.patch
+new file mode 100644
+index 0000000000..9adcbf65bc
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/107-rtl8198c-rtlwifi-32bit-mmio.patch
+@@ -0,0 +1,68 @@
++Subject: [PATCH] wifi: rtlwifi: 32-bit register access on RTL8198C
++
++DRAFT, compile-tested only. Same workaround as 100-rtl8198c-32bit-mmio.patch
++does for rtw88: build 8 and 16-bit accesses from 32-bit ones.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/pci.h
+++++ b/drivers/net/wireless/realtek/rtlwifi/pci.h
++@@ -242,12 +242,24 @@
++ #endif /* CONFIG_PM_SLEEP */
++ static inline u8 pci_read8_sync(struct rtl_priv *rtlpriv, u32 addr)
++ {
+++#if IS_ENABLED(CONFIG_RTL8198C)
+++	u32 val = readl((u8 __iomem *)rtlpriv->io.pci_mem_start + (addr & ~3));
+++
+++	return (val >> ((addr & 3) << 3)) & 0xff;
+++#else
++ 	return readb((u8 __iomem *)rtlpriv->io.pci_mem_start + addr);
+++#endif
++ }
++ 
++ static inline u16 pci_read16_sync(struct rtl_priv *rtlpriv, u32 addr)
++ {
+++#if IS_ENABLED(CONFIG_RTL8198C)
+++	u32 val = readl((u8 __iomem *)rtlpriv->io.pci_mem_start + (addr & ~3));
+++
+++	return (val >> ((addr & 3) << 3)) & 0xffff;
+++#else
++ 	return readw((u8 __iomem *)rtlpriv->io.pci_mem_start + addr);
+++#endif
++ }
++ 
++ static inline u32 pci_read32_sync(struct rtl_priv *rtlpriv, u32 addr)
++@@ -257,13 +269,31 @@
++ 
++ static inline void pci_write8_async(struct rtl_priv *rtlpriv, u32 addr, u8 val)
++ {
+++#if IS_ENABLED(CONFIG_RTL8198C)
+++	u8 __iomem *reg = (u8 __iomem *)rtlpriv->io.pci_mem_start + (addr & ~3);
+++	u32 shift = (addr & 3) << 3;
+++	u32 data = readl(reg);
+++
+++	data = (data & ~(0xffU << shift)) | ((u32)val << shift);
+++	writel(data, reg);
+++#else
++ 	writeb(val, (u8 __iomem *)rtlpriv->io.pci_mem_start + addr);
+++#endif
++ }
++ 
++ static inline void pci_write16_async(struct rtl_priv *rtlpriv,
++ 				     u32 addr, u16 val)
++ {
+++#if IS_ENABLED(CONFIG_RTL8198C)
+++	u8 __iomem *reg = (u8 __iomem *)rtlpriv->io.pci_mem_start + (addr & ~3);
+++	u32 shift = (addr & 3) << 3;
+++	u32 data = readl(reg);
+++
+++	data = (data & ~(0xffffU << shift)) | ((u32)val << shift);
+++	writel(data, reg);
+++#else
++ 	writew(val, (u8 __iomem *)rtlpriv->io.pci_mem_start + addr);
+++#endif
++ }
++ 
++ static inline void pci_write32_async(struct rtl_priv *rtlpriv,
+diff --git a/package/kernel/mac80211/patches/rtl/120-rtlwifi-8192ee-big-endian-32bit-fixes.patch b/package/kernel/mac80211/patches/rtl/120-rtlwifi-8192ee-big-endian-32bit-fixes.patch
+new file mode 100644
+index 0000000000..1be1a1a353
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/120-rtlwifi-8192ee-big-endian-32bit-fixes.patch
+@@ -0,0 +1,437 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: fixes for big-endian and 32-bit access
++
++DRAFT, compile-tested only, for the RTL8192ER on an RTL8198C.
++
++- efuse: read with one 32-bit write that has bit 31 clear, and make every
++  way to program the efuse a no-op on this SoC
++- firmware download and H2C mailboxes with 32-bit writes; do not write back
++  the write-1-to-clear checksum report bit
++- byte order of the EEPROM IDs, basic rates, TSF and PHY status bit fields
++- clear the RPWM interrupt with a 32-bit write
++- report HT rates of received frames as HT
++- keep the RX ring index right when a frame is dropped for lack of memory
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/efuse.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/efuse.c
++@@ -5,12 +5,43 @@
++ #include "efuse.h"
++ #include "pci.h"
++ #include <linux/export.h>
+++#include <linux/unaligned.h>
++ 
++ static const u8 PGPKT_DATA_SIZE = 8;
++ static const int EFUSE_MAX_SIZE = 512;
++ 
++ #define START_ADDRESS		0x1000
++ #define REG_MCUFWDL		0x0080
+++
+++/*
+++ * The RTL8198C has 32-bit register access only. Setting up a read with byte
+++ * writes would then write EFUSE_CTRL several times, each time with whatever
+++ * bit 31 holds, and bit 31 set starts a program cycle. Use a single write
+++ * with bit 31 clear. Programming the efuse is not supported on this SoC.
+++ */
+++static bool efuse_read_byte_32bit(struct rtl_priv *rtlpriv, u16 addr, u8 *data)
+++{
+++	u32 reg = rtlpriv->cfg->maps[EFUSE_CTRL];
+++	u32 val = rtl_read_dword(rtlpriv, reg);
+++	int i;
+++
+++	val &= ~(BIT(31) | GENMASK(17, 0));
+++	rtl_write_dword(rtlpriv, reg, val | (addr & 0x3ff) << 8);
+++
+++	for (i = 0; i < 1000; i++) {
+++		val = rtl_read_dword(rtlpriv, reg);
+++		if (val == 0xffffffff)
+++			break;
+++		if (val & BIT(31)) {
+++			*data = val & 0xff;
+++			return true;
+++		}
+++		udelay(1);
+++	}
+++
+++	*data = 0xff;
+++	return false;
+++}
++ 
++ static const struct rtl_efuse_ops efuse_ops = {
++ 	.efuse_onebyte_read = efuse_one_byte_read,
++@@ -49,6 +80,9 @@
++ 	u8 bytetemp;
++ 	u8 temp;
++ 
+++	if (IS_ENABLED(CONFIG_RTL8198C))
+++		return;
+++
++ 	bytetemp = rtl_read_byte(rtlpriv, rtlpriv->cfg->maps[SYS_FUNC_EN] + 1);
++ 	temp = bytetemp | 0x20;
++ 	rtl_write_byte(rtlpriv, rtlpriv->cfg->maps[SYS_FUNC_EN] + 1, temp);
++@@ -76,6 +110,14 @@
++ 	u32 k = 0;
++ 	const u32 efuse_len =
++ 		rtlpriv->cfg->maps[EFUSE_REAL_CONTENT_SIZE];
+++
+++	if (IS_ENABLED(CONFIG_RTL8198C)) {
+++		if (address < efuse_len)
+++			efuse_read_byte_32bit(rtlpriv, address, &data);
+++		else
+++			data = 0xFF;
+++		return data;
+++	}
++ 
++ 	if (address < efuse_len) {
++ 		temp = address & 0xFF;
++@@ -123,6 +165,9 @@
++ 	rtl_dbg(rtlpriv, COMP_EFUSE, DBG_LOUD, "Addr=%x Data =%x\n",
++ 		address, value);
++ 
+++	if (IS_ENABLED(CONFIG_RTL8198C))
+++		return;
+++
++ 	if (address < efuse_len) {
++ 		rtl_write_byte(rtlpriv, rtlpriv->cfg->maps[EFUSE_CTRL], value);
++ 
++@@ -166,6 +211,11 @@
++ 	u32 value32;
++ 	u8 readbyte;
++ 	u16 retry;
+++
+++	if (IS_ENABLED(CONFIG_RTL8198C)) {
+++		efuse_read_byte_32bit(rtlpriv, _offset, pbuf);
+++		return;
+++	}
++ 
++ 	/*
++ 	 * In case of USB devices, transfer speeds are limited, hence
++@@ -395,13 +445,18 @@
++ void efuse_shadow_read(struct ieee80211_hw *hw, u8 type,
++ 		       u16 offset, u32 *value)
++ {
++-	if (type == 1)
++-		efuse_shadow_read_1byte(hw, offset, (u8 *)value);
++-	else if (type == 2)
++-		efuse_shadow_read_2byte(hw, offset, (u16 *)value);
++-	else if (type == 4)
+++	u16 val16;
+++	u8 val8;
+++
+++	if (type == 1) {
+++		efuse_shadow_read_1byte(hw, offset, &val8);
+++		*value = val8;
+++	} else if (type == 2) {
+++		efuse_shadow_read_2byte(hw, offset, &val16);
+++		*value = val16;
+++	} else if (type == 4) {
++ 		efuse_shadow_read_4byte(hw, offset, value);
++-
+++	}
++ }
++ EXPORT_SYMBOL(efuse_shadow_read);
++ 
++@@ -427,6 +482,9 @@
++ 
++ 	rtl_dbg(rtlpriv, COMP_EFUSE, DBG_LOUD, "\n");
++ 
+++	if (IS_ENABLED(CONFIG_RTL8198C))
+++		return false;
+++
++ 	if (!efuse_shadow_update_chk(hw)) {
++ 		efuse_read_all_map(hw, &rtlefuse->efuse_map[EFUSE_INIT_MAP][0]);
++ 		memcpy(&rtlefuse->efuse_map[EFUSE_MODIFY_MAP][0],
++@@ -512,6 +570,9 @@
++ void efuse_force_write_vendor_id(struct ieee80211_hw *hw)
++ {
++ 	u8 tmpdata[8] = { 0xFF, 0xFF, 0xEC, 0x10, 0xFF, 0xFF, 0xFF, 0xFF };
+++
+++	if (IS_ENABLED(CONFIG_RTL8198C))
+++		return;
++ 
++ 	efuse_power_switch(hw, true, true);
++ 
++@@ -593,6 +654,9 @@
++ 	u8 tmpidx = 0;
++ 	int result;
++ 
+++	if (IS_ENABLED(CONFIG_RTL8198C))
+++		return efuse_read_byte_32bit(rtlpriv, addr, data);
+++
++ 	rtl_write_byte(rtlpriv, rtlpriv->cfg->maps[EFUSE_CTRL] + 1,
++ 		       (u8) (addr & 0xff));
++ 	rtl_write_byte(rtlpriv, rtlpriv->cfg->maps[EFUSE_CTRL] + 2,
++@@ -627,6 +691,9 @@
++ 
++ 	rtl_dbg(rtlpriv, COMP_EFUSE, DBG_LOUD,
++ 		"Addr = %x Data=%x\n", addr, data);
+++
+++	if (IS_ENABLED(CONFIG_RTL8198C))
+++		return false;
++ 
++ 	rtl_write_byte(rtlpriv,
++ 		       rtlpriv->cfg->maps[EFUSE_CTRL] + 1, (u8) (addr & 0xff));
++@@ -931,6 +998,9 @@
++ 	u8 badworden = 0x0F;
++ 	static int repeat_times;
++ 
+++	if (IS_ENABLED(CONFIG_RTL8198C))
+++		return false;
+++
++ 	if (efuse_get_current_size(hw) >= (EFUSE_MAX_SIZE -
++ 		rtlpriv->cfg->maps[EFUSE_OOB_PROTECT_BYTES_LEN])) {
++ 		RTPRINT(rtlpriv, FEEPROM, EFUSE_PG,
++@@ -1103,6 +1173,10 @@
++ 	u8 tempval;
++ 	u16 tmpv16;
++ 
+++	/* Never raise the programming voltage */
+++	if (IS_ENABLED(CONFIG_RTL8198C))
+++		write = false;
+++
++ 	if (pwrstate && (rtlhal->hw_type != HARDWARE_TYPE_RTL8192SE)) {
++ 		if (rtlhal->hw_type != HARDWARE_TYPE_RTL8192CE &&
++ 		    rtlhal->hw_type != HARDWARE_TYPE_RTL8192DE) {
++@@ -1226,7 +1300,7 @@
++ 	struct rtl_pci_priv *rtlpcipriv = rtl_pcipriv(hw);
++ 	struct device *dev = &rtlpcipriv->dev.pdev->dev;
++ 	u16 eeprom_id;
++-	u16 i, usvalue;
+++	u16 i;
++ 
++ 	switch (rtlefuse->epromtype) {
++ 	case EEPROM_BOOT_EFUSE:
++@@ -1247,7 +1321,7 @@
++ 	RT_PRINT_DATA(rtlpriv, COMP_INIT, DBG_DMESG, "MAP",
++ 		      hwinfo, max_size);
++ 
++-	eeprom_id = *((u16 *)&hwinfo[0]);
+++	eeprom_id = get_unaligned_le16(&hwinfo[0]);
++ 	if (eeprom_id != params[0]) {
++ 		rtl_dbg(rtlpriv, COMP_ERR, DBG_WARNING,
++ 			"EEPROM ID(%#x) is invalid!!\n", eeprom_id);
++@@ -1260,10 +1334,10 @@
++ 	if (rtlefuse->autoload_failflag)
++ 		return 1;
++ 
++-	rtlefuse->eeprom_vid = *(u16 *)&hwinfo[params[1]];
++-	rtlefuse->eeprom_did = *(u16 *)&hwinfo[params[2]];
++-	rtlefuse->eeprom_svid = *(u16 *)&hwinfo[params[3]];
++-	rtlefuse->eeprom_smid = *(u16 *)&hwinfo[params[4]];
+++	rtlefuse->eeprom_vid = get_unaligned_le16(&hwinfo[params[1]]);
+++	rtlefuse->eeprom_did = get_unaligned_le16(&hwinfo[params[2]]);
+++	rtlefuse->eeprom_svid = get_unaligned_le16(&hwinfo[params[3]]);
+++	rtlefuse->eeprom_smid = get_unaligned_le16(&hwinfo[params[4]]);
++ 	rtl_dbg(rtlpriv, COMP_INIT, DBG_LOUD,
++ 		"EEPROMId = 0x%4x\n", eeprom_id);
++ 	rtl_dbg(rtlpriv, COMP_INIT, DBG_LOUD,
++@@ -1275,14 +1349,12 @@
++ 	rtl_dbg(rtlpriv, COMP_INIT, DBG_LOUD,
++ 		"EEPROM SMID = 0x%4x\n", rtlefuse->eeprom_smid);
++ 
++-	for (i = 0; i < 6; i += 2) {
++-		usvalue = *(u16 *)&hwinfo[params[5] + i];
++-		*((u16 *)(&rtlefuse->dev_addr[i])) = usvalue;
++-	}
+++	for (i = 0; i < 6; i++)
+++		rtlefuse->dev_addr[i] = hwinfo[params[5] + i];
++ 	rtl_dbg(rtlpriv, COMP_INIT, DBG_DMESG, "%pM\n", rtlefuse->dev_addr);
++ 
++ 	rtlefuse->eeprom_channelplan = *&hwinfo[params[6]];
++-	rtlefuse->eeprom_version = *(u16 *)&hwinfo[params[7]];
+++	rtlefuse->eeprom_version = get_unaligned_le16(&hwinfo[params[7]]);
++ 	rtlefuse->txpwr_fromeprom = true;
++ 	rtlefuse->eeprom_oemid = *&hwinfo[params[8]];
++ 
++@@ -1323,7 +1395,12 @@
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	u32 i;
++ 
++-	if (rtlpriv->rtlhal.interface == INTF_PCI) {
+++	if (IS_ENABLED(CONFIG_RTL8198C)) {
+++		/* rtl_fill_dummy() has padded the image to 32 bits */
+++		for (i = 0; i + 4 <= size; i += 4)
+++			rtl_write_dword(rtlpriv, START_ADDRESS + i,
+++					get_unaligned_le32(buffer + i));
+++	} else if (rtlpriv->rtlhal.interface == INTF_PCI) {
++ 		for (i = 0; i < size; i++)
++ 			rtl_write_byte(rtlpriv, (START_ADDRESS + i),
++ 				       *(buffer + i));
++@@ -1339,6 +1416,16 @@
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	u8 value8;
++ 	u8 u8page = (u8)(page & 0x07);
+++	u32 val32;
+++
+++	if (IS_ENABLED(CONFIG_RTL8198C)) {
+++		/* Bit 2, the checksum report, is cleared by writing 1 */
+++		val32 = rtl_read_dword(rtlpriv, REG_MCUFWDL);
+++		val32 &= ~(GENMASK(18, 16) | BIT(2));
+++		rtl_write_dword(rtlpriv, REG_MCUFWDL, val32 | u8page << 16);
+++		rtl_fw_block_write(hw, buffer, size);
+++		return;
+++	}
++ 
++ 	value8 = (rtl_read_byte(rtlpriv, REG_MCUFWDL + 2) & 0xF8) | u8page;
++ 
++--- a/drivers/net/wireless/realtek/rtlwifi/pci.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/pci.c
++@@ -811,6 +811,17 @@
++ 						      rtlpci->rx_ring[rxring_idx].idx)) {
++ 				if (new_skb)
++ 					dev_kfree_skb_any(skb);
+++			}
+++			/* Frame dropped: still step over its descriptor */
+++			if (unlikely(!new_skb)) {
+++				struct rtl8192_rx_ring *ring =
+++					&rtlpci->rx_ring[hw_queue];
+++
+++				ring->next_rx_rp = (ring->next_rx_rp + 1) %
+++						   RTL_PCI_MAX_RX_COUNT;
+++				rx_remained_cnt--;
+++				rtl_write_word(rtlpriv, 0x3B4,
+++					       ring->next_rx_rp);
++ 			}
++ 		} else {
++ 			if (!_rtl_pci_init_one_rxdesc(hw, skb, (u8 *)pdesc,
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/fw.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/fw.c
++@@ -6,6 +6,7 @@
++ #include "../base.h"
++ #include "../core.h"
++ #include "../efuse.h"
+++#include <linux/unaligned.h>
++ #include "reg.h"
++ #include "def.h"
++ #include "fw.h"
++@@ -14,13 +15,14 @@
++ static void _rtl92ee_enable_fw_download(struct ieee80211_hw *hw, bool enable)
++ {
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
+++	u32 val;
++ 	u8 tmp;
++ 
++ 	if (enable) {
++-		rtl_write_byte(rtlpriv, REG_MCUFWDL, 0x05);
++-
++-		tmp = rtl_read_byte(rtlpriv, REG_MCUFWDL + 2);
++-		rtl_write_byte(rtlpriv, REG_MCUFWDL + 2, tmp & 0xf7);
+++		/* One write: bit 2 is cleared by writing 1 */
+++		val = rtl_read_dword(rtlpriv, REG_MCUFWDL);
+++		val &= ~(BIT(19) | 0xff);
+++		rtl_write_dword(rtlpriv, REG_MCUFWDL, val | 0x05);
++ 	} else {
++ 		tmp = rtl_read_byte(rtlpriv, REG_MCUFWDL);
++ 		rtl_write_byte(rtlpriv, REG_MCUFWDL, tmp & 0xfe);
++@@ -176,7 +178,6 @@
++ 	u8 boxcontent[4], boxextcontent[4];
++ 	u32 h2c_waitcounter = 0;
++ 	unsigned long flag;
++-	u8 idx;
++ 
++ 	if (ppsc->dot11_psmode != EACTIVE ||
++ 	    ppsc->inactive_pwrstate == ERFOFF) {
++@@ -303,10 +304,8 @@
++ 			memcpy((u8 *)(boxcontent) + 1,
++ 			       cmdbuffer + buf_index, cmd_len);
++ 
++-			for (idx = 0; idx < 4; idx++) {
++-				rtl_write_byte(rtlpriv, box_reg + idx,
++-					       boxcontent[idx]);
++-			}
+++			rtl_write_dword(rtlpriv, box_reg,
+++					get_unaligned_le32(boxcontent));
++ 			break;
++ 		case 4:
++ 		case 5:
++@@ -318,15 +317,11 @@
++ 			memcpy((u8 *)(boxcontent) + 1,
++ 			       cmdbuffer + buf_index, 3);
++ 
++-			for (idx = 0; idx < 4; idx++) {
++-				rtl_write_byte(rtlpriv, box_extreg + idx,
++-					       boxextcontent[idx]);
++-			}
++-
++-			for (idx = 0; idx < 4; idx++) {
++-				rtl_write_byte(rtlpriv, box_reg + idx,
++-					       boxcontent[idx]);
++-			}
+++			rtl_write_dword(rtlpriv, box_extreg,
+++					get_unaligned_le32(boxextcontent));
+++
+++			rtl_write_dword(rtlpriv, box_reg,
+++					get_unaligned_le32(boxcontent));
++ 			break;
++ 		default:
++ 			rtl_dbg(rtlpriv, COMP_ERR, DBG_LOUD,
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c
++@@ -180,7 +180,7 @@
++ 			rtlhal->fw_clk_change_in_progress = true;
++ 			spin_unlock_bh(&rtlpriv->locks.fw_ps_lock);
++ 			rtlhal->fw_ps_state = FW_PS_STATE(rpwm_val);
++-			rtl_write_word(rtlpriv, REG_HISR, 0x0100);
+++			rtl_write_dword(rtlpriv, REG_HISR, 0x0100);
++ 			rtlpriv->cfg->ops->set_hw_reg(hw, HW_VAR_SET_RPWM,
++ 						      (u8 *)(&rpwm_val));
++ 			spin_lock_bh(&rtlpriv->locks.fw_ps_lock);
++@@ -307,11 +307,9 @@
++ 		break;
++ 	case HW_VAR_CORRECT_TSF:{
++ 		u64 tsf;
++-		u32 *ptsf_low = (u32 *)&tsf;
++-		u32 *ptsf_high = ((u32 *)&tsf) + 1;
++-
++-		*ptsf_high = rtl_read_dword(rtlpriv, (REG_TSFTR + 4));
++-		*ptsf_low = rtl_read_dword(rtlpriv, REG_TSFTR);
+++
+++		tsf = (u64)rtl_read_dword(rtlpriv, REG_TSFTR + 4) << 32;
+++		tsf |= rtl_read_dword(rtlpriv, REG_TSFTR);
++ 
++ 		*((u64 *)(val)) = tsf;
++ 		}
++@@ -419,7 +417,7 @@
++ 			rtl_write_byte(rtlpriv, (REG_MACID + idx), val[idx]);
++ 		break;
++ 	case HW_VAR_BASIC_RATE:{
++-		u16 b_rate_cfg = ((u16 *)val)[0];
+++		u16 b_rate_cfg = *(u32 *)val;
++ 
++ 		b_rate_cfg = b_rate_cfg & 0x15f;
++ 		b_rate_cfg |= 0x01;
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c
++@@ -352,6 +352,7 @@
++ 	status->isampdu = (bool)(get_rx_desc_paggr(pdesc) == 1);
++ 	status->timestamp_low = get_rx_desc_tsfl(pdesc);
++ 	status->is_cck = RTL92EE_RX_HAL_IS_CCK_RATE(status->rate);
+++	status->is_ht = status->rate >= DESC_RATEMCS0;
++ 
++ 	status->macid = get_rx_desc_macid(pdesc);
++ 	if (get_rx_status_desc_pattern_match(pdesc))
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.h
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.h
++@@ -486,10 +486,8 @@
++ 	 rxmcs == DESC_RATE5_5M ||\
++ 	 rxmcs == DESC_RATE11M)
++ 
++-#define IS_LITTLE_ENDIAN	1
++-
++ struct phy_rx_agc_info_t {
++-	#if IS_LITTLE_ENDIAN
+++	#ifdef __LITTLE_ENDIAN
++ 		u8 gain:7, trsw:1;
++ 	#else
++ 		u8 trsw:1, gain:7;
++@@ -514,7 +512,7 @@
++ 	u8 stream_target_csi[2];
++ 	u8 sig_evm;
++ 	u8 rsvd_3;
++-#if IS_LITTLE_ENDIAN
+++#ifdef __LITTLE_ENDIAN
++ 	u8 antsel_rx_keep_2:1;	/*ex_intf_flg:1;*/
++ 	u8 sgi_en:1;
++ 	u8 rxsc:2;
+diff --git a/package/kernel/mac80211/patches/rtl/121-rtlwifi-8192ee-gapm-7100e-board.patch b/package/kernel/mac80211/patches/rtl/121-rtlwifi-8192ee-gapm-7100e-board.patch
+new file mode 100644
+index 0000000000..1b565a643c
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/121-rtlwifi-8192ee-gapm-7100e-board.patch
+@@ -0,0 +1,1149 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: support the GAPM-7100E board, RX only
++
++DRAFT, compile-tested only. The RTL8192ER of the Mercury GAPM-7100E has an
++empty efuse. Take fixed board settings instead: two antennas, no Bluetooth,
++no ASPM, MSI or power save, random MAC address, 20 MHz on channels 1 to 11.
++Both paths have an external PA and LNA; load the BB, RF and AGC tables and the
++pin settings of the vendor driver for them, mainline selects other ones.
++
++The transmitter is locked: frames are dropped before the TX rings, no IQ
++calibration, and all register writes pass a filter that keeps TX queues,
++beacons, power indexes, automatic ACK and efuse programming off.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/pci.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/pci.c
++@@ -1029,6 +1029,9 @@
++ 	struct rtl_tx_buffer_desc *pbuffer_desc = NULL;
++ 	u8 temp_one = 1;
++ 	u8 *entry;
+++
+++	if (READ_ONCE(rtlpriv->tx_locked))
+++		return;
++ 
++ 	memset(&tcb_desc, 0, sizeof(struct rtl_tcb_desc));
++ 	ring = &rtlpci->tx_ring[BEACON_QUEUE];
++@@ -1548,6 +1551,13 @@
++ 	struct rtl_pci *rtlpci = rtl_pcidev(rtl_pcipriv(hw));
++ 	u8 own;
++ 	u8 temp_one = 1;
+++
+++	if (READ_ONCE(rtlpriv->tx_locked)) {
+++		if (net_ratelimit())
+++			pr_warn("TX locked, frame dropped\n");
+++		dev_kfree_skb_any(skb);
+++		return 0;
+++	}
++ 
++ 	if (ieee80211_is_mgmt(fc))
++ 		rtl_tx_mgmt_proc(hw, skb);
++@@ -2218,6 +2228,9 @@
++ 		goto fail4;
++ 	}
++ 
+++	if (rtlpriv->cfg->ops->init_wiphy)
+++		rtlpriv->cfg->ops->init_wiphy(hw);
+++
++ 	err = ieee80211_register_hw(hw);
++ 	if (err) {
++ 		pr_err("Can't register mac80211 hw.\n");
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/Makefile
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/Makefile
++@@ -1,5 +1,7 @@
++ # SPDX-License-Identifier: GPL-2.0
++ rtl8192ee-objs :=		\
+++		board.o		\
+++		board_table.o	\
++ 		dm.o		\
++ 		fw.o		\
++ 		hw.o		\
++--- /dev/null
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.c
++@@ -0,0 +1,231 @@
+++// SPDX-License-Identifier: GPL-2.0
+++/*
+++ * Copyright (C) 2026 Dongwon Shin
+++ * Written with AI assistance: code by Claude (Anthropic).
+++ */
+++/*
+++ * RTL8192ER on the Mercury GAPM-7100E board: empty efuse, two antennas,
+++ * external PA and LNA on both paths, no Bluetooth.
+++ *
+++ * The transmitter is locked from probe on. While it is locked no frame
+++ * reaches the TX rings, and the register write functions below hold the TX
+++ * queues paused, the beacon functions off, the power indexes and the MAC
+++ * address (automatic ACK) at 0, no matter which part of the driver writes.
+++ */
+++
+++#include "../wifi.h"
+++#include "../pci.h"
+++#include "../regd.h"
+++#include <linux/debugfs.h>
+++#include <linux/etherdevice.h>
+++#include <linux/of.h>
+++#include <linux/seq_file.h>
+++#include "reg.h"
+++#include "def.h"
+++#include "phy.h"
+++#include "board.h"
+++
+++#define XCAP_DEFAULT	0x20
+++
+++/* There is one such chip on the board */
+++static struct {
+++	bool active;
+++	/* Allows the power index registers to be written, for set_txpower */
+++	bool power_open;
+++	/* Serialises the read-modify-write of partial register writes */
+++	spinlock_t lock;
+++} board;
+++
+++static const u16 power_regs[] = {
+++	RTXAGC_A_RATE18_06, RTXAGC_A_RATE54_24, RTXAGC_A_CCK1_MCS32,
+++	RTXAGC_A_MCS03_MCS00, RTXAGC_A_MCS07_MCS04, RTXAGC_A_MCS11_MCS08,
+++	RTXAGC_A_MCS15_MCS12, RTXAGC_B_RATE18_06, RTXAGC_B_RATE54_24,
+++	RTXAGC_B_CCK1_55_MCS32, RTXAGC_B_MCS03_MCS00, RTXAGC_B_MCS07_MCS04,
+++	RTXAGC_B_MCS11_MCS08, RTXAGC_B_MCS15_MCS12, RTXAGC_B_CCK11_A_CCK2_11,
+++};
+++
+++bool rtl92ee_board_active(void)
+++{
+++	return board.active;
+++}
+++
+++/* Last check of every 32-bit value on its way to the chip */
+++static u32 board_filter(struct rtl_priv *rtlpriv, u32 reg, u32 val)
+++{
+++	int i;
+++
+++	/* Bit 31: start an efuse program cycle, programming voltage on */
+++	if (reg == REG_EFUSE_CTRL || reg == REG_EFUSE_TEST)
+++		return val & ~BIT(31);
+++
+++	if (rtlpriv->tx_locked || !board.power_open)
+++		for (i = 0; i < ARRAY_SIZE(power_regs); i++)
+++			if (reg == power_regs[i])
+++				return 0;
+++
+++	if (!rtlpriv->tx_locked)
+++		return val;
+++
+++	switch (reg) {
+++	case REG_FWHW_TXQ_CTRL:			/* beacon queue */
+++		return val & ~BIT(22);
+++	case REG_TXPAUSE & ~3:
+++		return val | 0xff << 16;
+++	case REG_BCN_CTRL:			/* beacon function, 2 ports */
+++		return val & ~(BIT(3) | BIT(11));
+++	case REG_MACID:
+++		return 0;
+++	case REG_MACID + 4:
+++		return val & 0xffff0000;
+++	}
+++	return val;
+++}
+++
+++static void board_write(struct rtl_priv *rtlpriv, u32 addr, u32 mask, u32 val)
+++{
+++	u32 reg = addr & ~3, shift = (addr & 3) * 8;
+++	void __iomem *io = (u8 __iomem *)rtlpriv->io.pci_mem_start + reg;
+++	unsigned long flags;
+++
+++	spin_lock_irqsave(&board.lock, flags);
+++	if (mask != 0xffffffff)
+++		val = (readl(io) & ~(mask << shift)) | (val & mask) << shift;
+++	writel(board_filter(rtlpriv, reg, val), io);
+++	spin_unlock_irqrestore(&board.lock, flags);
+++}
+++
+++static void board_write8(struct rtl_priv *rtlpriv, u32 addr, u8 val)
+++{
+++	board_write(rtlpriv, addr, 0xff, val);
+++}
+++
+++static void board_write16(struct rtl_priv *rtlpriv, u32 addr, u16 val)
+++{
+++	board_write(rtlpriv, addr, 0xffff, val);
+++}
+++
+++static void board_write32(struct rtl_priv *rtlpriv, u32 addr, u32 val)
+++{
+++	board_write(rtlpriv, addr, 0xffffffff, val);
+++}
+++
+++/* Passes the current values of the guarded registers through the filter */
+++static void board_apply_lock(struct rtl_priv *rtlpriv)
+++{
+++	static const u16 regs[] = {
+++		REG_TXPAUSE & ~3, REG_BCN_CTRL, REG_FWHW_TXQ_CTRL,
+++		REG_MACID, REG_MACID + 4,
+++	};
+++	int i;
+++
+++	for (i = 0; i < ARRAY_SIZE(regs); i++)
+++		rtl_write_dword(rtlpriv, regs[i],
+++				rtl_read_dword(rtlpriv, regs[i]));
+++	for (i = 0; i < ARRAY_SIZE(power_regs); i++)
+++		rtl_write_dword(rtlpriv, power_regs[i], 0);
+++}
+++
+++/*
+++ * Replaces the efuse for this board, which is not even read. Returns false on
+++ * any other board.
+++ */
+++bool rtl92ee_board_probe(struct ieee80211_hw *hw)
+++{
+++	struct rtl_priv *rtlpriv = rtl_priv(hw);
+++	struct rtl_efuse *efuse = rtl_efuse(rtlpriv);
+++	struct rtl_hal *rtlhal = rtl_hal(rtlpriv);
+++
+++	memset(&board, 0, sizeof(board));
+++	if (!of_machine_is_compatible("mercury,gapm-7100e"))
+++		return false;
+++
+++	spin_lock_init(&board.lock);
+++	board.active = true;
+++	WRITE_ONCE(rtlpriv->tx_locked, true);
+++
+++	rtlpriv->io.write8 = board_write8;
+++	rtlpriv->io.write16 = board_write16;
+++	rtlpriv->io.write32 = board_write32;
+++
+++	efuse->epromtype = EEPROM_BOOT_EFUSE;
+++	efuse->autoload_failflag = true;
+++	efuse->txpwr_fromeprom = false;
+++	efuse->eeprom_regulatory = 0;
+++	efuse->channel_plan = COUNTRY_CODE_WORLD_WIDE_13;
+++	efuse->crystalcap = XCAP_DEFAULT;
+++	efuse->eeprom_crystalcap = XCAP_DEFAULT;
+++	efuse->eeprom_thermalmeter = EEPROM_DEFAULT_THERMALMETER;
+++	efuse->thermalmeter[0] = EEPROM_DEFAULT_THERMALMETER;
+++	efuse->apk_thermalmeterignore = true;
+++	efuse->antenna_div_type = NO_ANTDIV;
+++	efuse->antenna_div_cfg = 0;
+++	efuse->board_type = 0;
+++	rtlhal->board_type = 0;
+++	rtlhal->oem_id = RT_CID_DEFAULT;
+++	rtlpriv->btcoexist.btc_info.btcoexist = 0;
+++	eth_random_addr(efuse->dev_addr);
+++
+++	pr_info("rtl8192ee: GAPM-7100E board settings, TX LOCKED\n");
+++	return true;
+++}
+++
+++/* Station and AP, 20 MHz, channels 1 to 11 */
+++void rtl92ee_board_init_wiphy(struct ieee80211_hw *hw)
+++{
+++	struct ieee80211_supported_band *sband =
+++		hw->wiphy->bands[NL80211_BAND_2GHZ];
+++	int i;
+++
+++	if (!board.active)
+++		return;
+++
+++	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
+++				     BIT(NL80211_IFTYPE_AP);
+++	hw->wiphy->regulatory_flags |= REGULATORY_DISABLE_BEACON_HINTS;
+++
+++	sband->ht_cap.cap &= ~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
+++			       IEEE80211_HT_CAP_SGI_40 |
+++			       IEEE80211_HT_CAP_DSSSCCK40);
+++	sband->ht_cap.mcs.rx_mask[4] = 0;
+++	sband->ht_cap.mcs.rx_highest = 0;
+++
+++	for (i = 0; i < sband->n_channels; i++) {
+++		sband->channels[i].flags |= IEEE80211_CHAN_NO_HT40;
+++		if (sband->channels[i].hw_value > 11)
+++			sband->channels[i].flags |= IEEE80211_CHAN_DISABLED;
+++	}
+++}
+++
+++/* Pins of the external PA and LNA and the CCK TX filter, as vendor driver */
+++void rtl92ee_board_bb_config(struct ieee80211_hw *hw)
+++{
+++	struct rtl_priv *rtlpriv = rtl_priv(hw);
+++
+++	rtl_set_bbreg(hw, 0x4c, 0x0fffffff, 0x00628282);
+++	rtl_set_bbreg(hw, 0x930, 0x00ff000f, 0x00540000);
+++	rtl_write_dword(rtlpriv, 0x938, 0x00000540);
+++	rtl_write_dword(rtlpriv, 0x940, 0x00000015);
+++	rtl_write_dword(rtlpriv, 0x944, 0x0000ffff);
+++	rtl_write_byte(rtlpriv, 0x462, 0x02);
+++	rtl_write_word(rtlpriv, 0x4ca, 0x1414);
+++
+++	rtl_set_bbreg(hw, 0xa20, 0xffff0000, 0x1213);
+++	rtl_write_dword(rtlpriv, 0xa24, 0x060a0d10);
+++	rtl_set_bbreg(hw, 0xa28, 0x0000ffff, 0x0103);
+++}
+++
+++/* End of the chip start */
+++void rtl92ee_board_hw_init_done(struct ieee80211_hw *hw)
+++{
+++	struct rtl_priv *rtlpriv = rtl_priv(hw);
+++
+++	if (rtlpriv->tx_locked)
+++		board_apply_lock(rtlpriv);
+++	else
+++		rtl_write_byte(rtlpriv, REG_TXPAUSE, 0);
+++}
+++
+++void rtl92ee_board_set_txpower(struct ieee80211_hw *hw, u8 channel)
+++{
+++	board_apply_lock(rtl_priv(hw));
+++}
++--- /dev/null
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.h
++@@ -0,0 +1,31 @@
+++/* SPDX-License-Identifier: GPL-2.0 */
+++/*
+++ * Copyright (C) 2026 Dongwon Shin
+++ * Written with AI assistance: code by Claude (Anthropic).
+++ */
+++
+++#ifndef __RTL92EE_BOARD_H__
+++#define __RTL92EE_BOARD_H__
+++
+++/*
+++ * Support for the RTL8192ER on the Mercury GAPM-7100E board. Its efuse is
+++ * empty, so everything that normally comes from there is fixed here.
+++ */
+++
+++extern const u32 rtl92ee_hp_phy_reg[][2];
+++extern const u32 rtl92ee_hp_phy_reg_len;
+++extern const u32 rtl92ee_hp_agc_tab[][2];
+++extern const u32 rtl92ee_hp_agc_tab_len;
+++extern const u32 rtl92ee_hp_radioa[][2];
+++extern const u32 rtl92ee_hp_radioa_len;
+++extern const u32 rtl92ee_hp_radiob[][2];
+++extern const u32 rtl92ee_hp_radiob_len;
+++
+++bool rtl92ee_board_active(void);
+++bool rtl92ee_board_probe(struct ieee80211_hw *hw);
+++void rtl92ee_board_init_wiphy(struct ieee80211_hw *hw);
+++void rtl92ee_board_bb_config(struct ieee80211_hw *hw);
+++void rtl92ee_board_hw_init_done(struct ieee80211_hw *hw);
+++void rtl92ee_board_set_txpower(struct ieee80211_hw *hw, u8 channel);
+++
+++#endif
++--- /dev/null
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board_table.c
++@@ -0,0 +1,542 @@
+++// SPDX-License-Identifier: GPL-2.0
+++/*
+++ * Copyright (C) 2026 Dongwon Shin
+++ * Written with AI assistance: code by Claude (Anthropic).
+++ */
+++/*
+++ * BB, RF and AGC settings of the RTL8192ER for boards with an external PA and
+++ * an external LNA ("hp" tables, version 023, 2013-09-10), as the vendor
+++ * driver of the Mercury GAPM-7100E loads them. Values common to every unit,
+++ * no calibration data. An address of 0xfe is a delay.
+++ */
+++
+++#include "../wifi.h"
+++#include "board.h"
+++
+++const u32 rtl92ee_hp_phy_reg[][2] = {
+++	{ 0x800, 0x80040000 },
+++	{ 0x804, 0x00000003 },
+++	{ 0x808, 0x0000fc00 },
+++	{ 0x80c, 0x0000000a },
+++	{ 0x810, 0x10001331 },
+++	{ 0x814, 0x020c3d10 },
+++	{ 0x818, 0x02220385 },
+++	{ 0x81c, 0x00000000 },
+++	{ 0x820, 0x01000100 },
+++	{ 0x824, 0x00390004 },
+++	{ 0x828, 0x01000100 },
+++	{ 0x82c, 0x00390004 },
+++	{ 0x830, 0x32323232 },
+++	{ 0x834, 0x30303030 },
+++	{ 0x838, 0x30303030 },
+++	{ 0x83c, 0x30303030 },
+++	{ 0x840, 0x00010000 },
+++	{ 0x844, 0x00010000 },
+++	{ 0x848, 0x28282828 },
+++	{ 0x84c, 0x28282828 },
+++	{ 0x850, 0x00000000 },
+++	{ 0x854, 0x00000000 },
+++	{ 0x858, 0x009a009a },
+++	{ 0x85c, 0x01000014 },
+++	{ 0x860, 0x66f60000 },
+++	{ 0x864, 0x061f0000 },
+++	{ 0x868, 0x30303030 },
+++	{ 0x86c, 0x30303030 },
+++	{ 0x870, 0x00000000 },
+++	{ 0x874, 0x55004200 },
+++	{ 0x878, 0x08080808 },
+++	{ 0x87c, 0x00000000 },
+++	{ 0x880, 0xb0000c1c },
+++	{ 0x884, 0x00000001 },
+++	{ 0x888, 0x00000000 },
+++	{ 0x88c, 0xcc0000c0 },
+++	{ 0x890, 0x00000800 },
+++	{ 0x894, 0xfffffffe },
+++	{ 0x898, 0x40302010 },
+++	{ 0x900, 0x00000000 },
+++	{ 0x904, 0x00000023 },
+++	{ 0x908, 0x00000000 },
+++	{ 0x90c, 0x81121313 },
+++	{ 0x910, 0x826c0001 },
+++	{ 0x914, 0x00000001 },
+++	{ 0x918, 0x00000000 },
+++	{ 0x91c, 0x00010000 },
+++	{ 0x924, 0x00000001 },
+++	{ 0x928, 0x00000000 },
+++	{ 0x92c, 0x00000000 },
+++	{ 0x930, 0x00000000 },
+++	{ 0x934, 0x00000000 },
+++	{ 0x938, 0x00000000 },
+++	{ 0x93c, 0x00000000 },
+++	{ 0x940, 0x00000000 },
+++	{ 0x944, 0x00000000 },
+++	{ 0x94c, 0x00000008 },
+++	{ 0xa00, 0x00d0c7c8 },
+++	{ 0xa04, 0x81ff000c },
+++	{ 0xa08, 0x8c838300 },
+++	{ 0xa0c, 0x2e2e120f },
+++	{ 0xa10, 0x95009b78 },
+++	{ 0xa14, 0x1114d028 },
+++	{ 0xa18, 0x00881117 },
+++	{ 0xa1c, 0x89140f00 },
+++	{ 0xa20, 0x1a1b0000 },
+++	{ 0xa24, 0x090e1317 },
+++	{ 0xa28, 0x00000204 },
+++	{ 0xa2c, 0x00d30000 },
+++	{ 0xa70, 0x101fbf00 },
+++	{ 0xa74, 0x00000007 },
+++	{ 0xa78, 0x00000900 },
+++	{ 0xa7c, 0x225b0606 },
+++	{ 0xa80, 0x218075b1 },
+++	{ 0xb38, 0x00000000 },
+++	{ 0xc00, 0x48071d40 },
+++	{ 0xc04, 0x03a05633 },
+++	{ 0xc08, 0x000000e4 },
+++	{ 0xc0c, 0x6c6c6c6c },
+++	{ 0xc10, 0x08800000 },
+++	{ 0xc14, 0x40000100 },
+++	{ 0xc18, 0x08800000 },
+++	{ 0xc1c, 0x40000100 },
+++	{ 0xc20, 0x00000000 },
+++	{ 0xc24, 0x00000000 },
+++	{ 0xc28, 0x00000000 },
+++	{ 0xc2c, 0x00000000 },
+++	{ 0xc30, 0x69e9ac47 },
+++	{ 0xc34, 0x469652af },
+++	{ 0xc38, 0x49795994 },
+++	{ 0xc3c, 0x0a97971c },
+++	{ 0xc40, 0x1f7c403f },
+++	{ 0xc44, 0x000100b7 },
+++	{ 0xc48, 0xec020107 },
+++	{ 0xc4c, 0x007f037f },
+++	{ 0xc50, 0x00340220 },
+++	{ 0xc54, 0x0080801f },
+++	{ 0xc58, 0x00000220 },
+++	{ 0xc5c, 0x00248492 },
+++	{ 0xc60, 0x00000000 },
+++	{ 0xc64, 0x7112848b },
+++	{ 0xc68, 0x47c00bff },
+++	{ 0xc6c, 0x00000036 },
+++	{ 0xc70, 0x00000600 },
+++	{ 0xc74, 0x02013169 },
+++	{ 0xc78, 0x0000001f },
+++	{ 0xc7c, 0x00b91612 },
+++	{ 0xc80, 0x2d4000b5 },
+++	{ 0xc84, 0x21f60000 },
+++	{ 0xc88, 0x2d4000b5 },
+++	{ 0xc8c, 0xa0e40000 },
+++	{ 0xc90, 0x00121820 },
+++	{ 0xc94, 0x00000000 },
+++	{ 0xc98, 0x00121820 },
+++	{ 0xc9c, 0x00007f7f },
+++	{ 0xca0, 0x00000000 },
+++	{ 0xca4, 0x000300a0 },
+++	{ 0xca8, 0x00000000 },
+++	{ 0xcac, 0x00000000 },
+++	{ 0xcb0, 0x00000000 },
+++	{ 0xcb4, 0x00000000 },
+++	{ 0xcb8, 0x00000000 },
+++	{ 0xcbc, 0x28000000 },
+++	{ 0xcc0, 0x00000000 },
+++	{ 0xcc4, 0x00000000 },
+++	{ 0xcc8, 0x00000000 },
+++	{ 0xccc, 0x00000000 },
+++	{ 0xcd0, 0x00000000 },
+++	{ 0xcd4, 0x00000000 },
+++	{ 0xcd8, 0x64b22427 },
+++	{ 0xcdc, 0x00766932 },
+++	{ 0xce0, 0x00222222 },
+++	{ 0xce4, 0x00040000 },
+++	{ 0xce8, 0x77644302 },
+++	{ 0xcec, 0x2f97d40c },
+++	{ 0xd00, 0x00080740 },
+++	{ 0xd04, 0x00020403 },
+++	{ 0xd08, 0x0000907f },
+++	{ 0xd0c, 0x20010201 },
+++	{ 0xd10, 0xa0633333 },
+++	{ 0xd14, 0x3333bc43 },
+++	{ 0xd18, 0x7a8f5b6b },
+++	{ 0xd1c, 0x0000007f },
+++	{ 0xd2c, 0xcc979975 },
+++	{ 0xd30, 0x00000000 },
+++	{ 0xd34, 0x80608000 },
+++	{ 0xd38, 0x00000000 },
+++	{ 0xd3c, 0x00127353 },
+++	{ 0xd40, 0x00000000 },
+++	{ 0xd44, 0x00000000 },
+++	{ 0xd48, 0x00000000 },
+++	{ 0xd4c, 0x00000000 },
+++	{ 0xd50, 0x6437140a },
+++	{ 0xd54, 0x00000000 },
+++	{ 0xd58, 0x00000282 },
+++	{ 0xd5c, 0x30032064 },
+++	{ 0xd60, 0x4653de68 },
+++	{ 0xd64, 0x04518a3c },
+++	{ 0xd68, 0x00002101 },
+++	{ 0xd6c, 0x2a201c16 },
+++	{ 0xd70, 0x1812362e },
+++	{ 0xd74, 0x322c2220 },
+++	{ 0xd78, 0x000e3c24 },
+++	{ 0xd80, 0x01081008 },
+++	{ 0xd84, 0x00000800 },
+++	{ 0xd88, 0xf0b50000 },
+++	{ 0xe00, 0x30303030 },
+++	{ 0xe04, 0x30303030 },
+++	{ 0xe08, 0x03903030 },
+++	{ 0xe10, 0x30303030 },
+++	{ 0xe14, 0x30303030 },
+++	{ 0xe18, 0x30303030 },
+++	{ 0xe1c, 0x30303030 },
+++	{ 0xe28, 0x00000000 },
+++	{ 0xe30, 0x1000dc1f },
+++	{ 0xe34, 0x10008c1f },
+++	{ 0xe38, 0x02140102 },
+++	{ 0xe3c, 0x681604c2 },
+++	{ 0xe40, 0x01007c00 },
+++	{ 0xe44, 0x01004800 },
+++	{ 0xe48, 0xfb000000 },
+++	{ 0xe4c, 0x000028d1 },
+++	{ 0xe50, 0x1000dc1f },
+++	{ 0xe54, 0x10008c1f },
+++	{ 0xe58, 0x02140102 },
+++	{ 0xe5c, 0x28160d05 },
+++	{ 0xe60, 0x00000008 },
+++	{ 0xe68, 0x0fc05656 },
+++	{ 0xe6c, 0x03c09696 },
+++	{ 0xe70, 0x03c09696 },
+++	{ 0xe74, 0x0c005656 },
+++	{ 0xe78, 0x0c005656 },
+++	{ 0xe7c, 0x0c005656 },
+++	{ 0xe80, 0x0c005656 },
+++	{ 0xe84, 0x03c09696 },
+++	{ 0xe88, 0x0c005656 },
+++	{ 0xe8c, 0x03c09696 },
+++	{ 0xed0, 0x03c09696 },
+++	{ 0xed4, 0x03c09696 },
+++	{ 0xed8, 0x03c09696 },
+++	{ 0xedc, 0x0000d6d6 },
+++	{ 0xee0, 0x0000d6d6 },
+++	{ 0xeec, 0x0fc01616 },
+++	{ 0xee4, 0xb0000c1c },
+++	{ 0xee8, 0x00000001 },
+++	{ 0xf14, 0x00000003 },
+++	{ 0xf4c, 0x00000000 },
+++	{ 0xf00, 0x00000300 },
+++};
+++const u32 rtl92ee_hp_phy_reg_len = ARRAY_SIZE(rtl92ee_hp_phy_reg);
+++
+++const u32 rtl92ee_hp_agc_tab[][2] = {
+++	{ 0xc78, 0xff000001 },
+++	{ 0xc78, 0xff010001 },
+++	{ 0xc78, 0xff020001 },
+++	{ 0xc78, 0xff030001 },
+++	{ 0xc78, 0xff040001 },
+++	{ 0xc78, 0xfe050001 },
+++	{ 0xc78, 0xfd060001 },
+++	{ 0xc78, 0xfc070001 },
+++	{ 0xc78, 0xfb080001 },
+++	{ 0xc78, 0xfa090001 },
+++	{ 0xc78, 0xf90a0001 },
+++	{ 0xc78, 0xf80b0001 },
+++	{ 0xc78, 0xf70c0001 },
+++	{ 0xc78, 0xf60d0001 },
+++	{ 0xc78, 0xf50e0001 },
+++	{ 0xc78, 0xf40f0001 },
+++	{ 0xc78, 0xf3100001 },
+++	{ 0xc78, 0xf2110001 },
+++	{ 0xc78, 0xf1120001 },
+++	{ 0xc78, 0xf0130001 },
+++	{ 0xc78, 0xef140001 },
+++	{ 0xc78, 0xee150001 },
+++	{ 0xc78, 0xed160001 },
+++	{ 0xc78, 0xec170001 },
+++	{ 0xc78, 0xeb180001 },
+++	{ 0xc78, 0xea190001 },
+++	{ 0xc78, 0xe91a0001 },
+++	{ 0xc78, 0xe81b0001 },
+++	{ 0xc78, 0xe71c0001 },
+++	{ 0xc78, 0xe61d0001 },
+++	{ 0xc78, 0xe51e0001 },
+++	{ 0xc78, 0x891f0001 },
+++	{ 0xc78, 0x88200001 },
+++	{ 0xc78, 0x87210001 },
+++	{ 0xc78, 0x86220001 },
+++	{ 0xc78, 0xa9230001 },
+++	{ 0xc78, 0xa8240001 },
+++	{ 0xc78, 0x6a250001 },
+++	{ 0xc78, 0x69260001 },
+++	{ 0xc78, 0x68270001 },
+++	{ 0xc78, 0x67280001 },
+++	{ 0xc78, 0x66290001 },
+++	{ 0xc78, 0x652a0001 },
+++	{ 0xc78, 0x642b0001 },
+++	{ 0xc78, 0x4a2c0001 },
+++	{ 0xc78, 0x492d0001 },
+++	{ 0xc78, 0x482e0001 },
+++	{ 0xc78, 0x472f0001 },
+++	{ 0xc78, 0x46300001 },
+++	{ 0xc78, 0x45310001 },
+++	{ 0xc78, 0x44320001 },
+++	{ 0xc78, 0x43330001 },
+++	{ 0xc78, 0x42340001 },
+++	{ 0xc78, 0x41350001 },
+++	{ 0xc78, 0x40360001 },
+++	{ 0xc78, 0x40370001 },
+++	{ 0xc78, 0x40380001 },
+++	{ 0xc78, 0x40390001 },
+++	{ 0xc78, 0x403a0001 },
+++	{ 0xc78, 0x403b0001 },
+++	{ 0xc78, 0x403c0001 },
+++	{ 0xc78, 0x403d0001 },
+++	{ 0xc78, 0x403e0001 },
+++	{ 0xc78, 0x403f0001 },
+++	{ 0xc78, 0xff400001 },
+++	{ 0xc78, 0xff410001 },
+++	{ 0xc78, 0xfe420001 },
+++	{ 0xc78, 0xfd430001 },
+++	{ 0xc78, 0xfc440001 },
+++	{ 0xc78, 0xfb450001 },
+++	{ 0xc78, 0xfa460001 },
+++	{ 0xc78, 0xf9470001 },
+++	{ 0xc78, 0xf8480001 },
+++	{ 0xc78, 0xf7490001 },
+++	{ 0xc78, 0xf64a0001 },
+++	{ 0xc78, 0xf54b0001 },
+++	{ 0xc78, 0xf44c0001 },
+++	{ 0xc78, 0xf34d0001 },
+++	{ 0xc78, 0xf24e0001 },
+++	{ 0xc78, 0xf14f0001 },
+++	{ 0xc78, 0xf0500001 },
+++	{ 0xc78, 0xef510001 },
+++	{ 0xc78, 0xee520001 },
+++	{ 0xc78, 0xed530001 },
+++	{ 0xc78, 0xec540001 },
+++	{ 0xc78, 0xeb550001 },
+++	{ 0xc78, 0xea560001 },
+++	{ 0xc78, 0xe9570001 },
+++	{ 0xc78, 0xe8580001 },
+++	{ 0xc78, 0xe7590001 },
+++	{ 0xc78, 0xe65a0001 },
+++	{ 0xc78, 0xe55b0001 },
+++	{ 0xc78, 0xe45c0001 },
+++	{ 0xc78, 0xe35d0001 },
+++	{ 0xc78, 0xe25e0001 },
+++	{ 0xc78, 0xe15f0001 },
+++	{ 0xc78, 0xe0600001 },
+++	{ 0xc78, 0x85610001 },
+++	{ 0xc78, 0x84620001 },
+++	{ 0xc78, 0x83630001 },
+++	{ 0xc78, 0x82640001 },
+++	{ 0xc78, 0xa5650001 },
+++	{ 0xc78, 0xa4660001 },
+++	{ 0xc78, 0xa3670001 },
+++	{ 0xc78, 0x65680001 },
+++	{ 0xc78, 0x64690001 },
+++	{ 0xc78, 0x636a0001 },
+++	{ 0xc78, 0x626b0001 },
+++	{ 0xc78, 0x616c0001 },
+++	{ 0xc78, 0x606d0001 },
+++	{ 0xc78, 0x466e0001 },
+++	{ 0xc78, 0x456f0001 },
+++	{ 0xc78, 0x44700001 },
+++	{ 0xc78, 0x43710001 },
+++	{ 0xc78, 0x42720001 },
+++	{ 0xc78, 0x41730001 },
+++	{ 0xc78, 0x40740001 },
+++	{ 0xc78, 0x40750001 },
+++	{ 0xc78, 0x40760001 },
+++	{ 0xc78, 0x40770001 },
+++	{ 0xc78, 0x40780001 },
+++	{ 0xc78, 0x40790001 },
+++	{ 0xc78, 0x407a0001 },
+++	{ 0xc78, 0x407b0001 },
+++	{ 0xc78, 0x407c0001 },
+++	{ 0xc78, 0x407d0001 },
+++	{ 0xc78, 0x407e0001 },
+++	{ 0xc78, 0x407f0001 },
+++	{ 0xc50, 0x00040222 },
+++	{ 0xc50, 0x00040220 },
+++};
+++const u32 rtl92ee_hp_agc_tab_len = ARRAY_SIZE(rtl92ee_hp_agc_tab);
+++
+++const u32 rtl92ee_hp_radioa[][2] = {
+++	{ 0x07f, 0x00000082 },
+++	{ 0x081, 0x0003fc00 },
+++	{ 0x000, 0x00030000 },
+++	{ 0x008, 0x00008400 },
+++	{ 0x018, 0x00000407 },
+++	{ 0x019, 0x00000012 },
+++	{ 0x01b, 0x00000064 },
+++	{ 0x01e, 0x00080009 },
+++	{ 0x01f, 0x00000880 },
+++	{ 0x02f, 0x0001a060 },
+++	{ 0x03f, 0x00000000 },
+++	{ 0x042, 0x000060c0 },
+++	{ 0x057, 0x000d0000 },
+++	{ 0x058, 0x000be180 },
+++	{ 0x067, 0x00001552 },
+++	{ 0x083, 0x00000000 },
+++	{ 0x0b0, 0x000ff9f1 },
+++	{ 0x0b1, 0x00055418 },
+++	{ 0x0b2, 0x0008cc00 },
+++	{ 0x0b4, 0x00043083 },
+++	{ 0x0b5, 0x00008166 },
+++	{ 0x0b6, 0x0000803e },
+++	{ 0x0b7, 0x0001c69f },
+++	{ 0x0b8, 0x0000407f },
+++	{ 0x0b9, 0x00080001 },
+++	{ 0x0ba, 0x00040001 },
+++	{ 0x0bb, 0x00000400 },
+++	{ 0x0bf, 0x000c0000 },
+++	{ 0x0c2, 0x00002400 },
+++	{ 0x0c3, 0x00000009 },
+++	{ 0x0c4, 0x00040c91 },
+++	{ 0x0c5, 0x00099999 },
+++	{ 0x0c6, 0x000000a3 },
+++	{ 0x0c7, 0x00088820 },
+++	{ 0x0c8, 0x00076c06 },
+++	{ 0x0c9, 0x00000000 },
+++	{ 0x0ca, 0x00080000 },
+++	{ 0x0df, 0x00000180 },
+++	{ 0x0ef, 0x000001a0 },
+++	{ 0x051, 0x00069545 },
+++	{ 0x052, 0x0007e45e },
+++	{ 0x053, 0x00000071 },
+++	{ 0x056, 0x00051ff3 },
+++	{ 0x035, 0x000000a8 },
+++	{ 0x035, 0x000001e2 },
+++	{ 0x035, 0x000002a8 },
+++	{ 0x036, 0x00001c24 },
+++	{ 0x036, 0x00009c24 },
+++	{ 0x036, 0x00011c24 },
+++	{ 0x036, 0x00019c24 },
+++	{ 0x018, 0x00000c07 },
+++	{ 0x05a, 0x00048000 },
+++	{ 0x019, 0x000739d0 },
+++	{ 0x034, 0x0000a093 },
+++	{ 0x034, 0x0000908f },
+++	{ 0x034, 0x0000808c },
+++	{ 0x034, 0x0000704d },
+++	{ 0x034, 0x0000604a },
+++	{ 0x034, 0x00005047 },
+++	{ 0x034, 0x0000400a },
+++	{ 0x034, 0x00003007 },
+++	{ 0x034, 0x00002004 },
+++	{ 0x034, 0x00001001 },
+++	{ 0x034, 0x00000000 },
+++	{ 0x000, 0x00030159 },
+++	{ 0x084, 0x00068180 },
+++	{ 0x086, 0x0000010e },
+++	{ 0x087, 0x0004ff80 },
+++	{ 0x08e, 0x00065540 },
+++	{ 0x08f, 0x00088000 },
+++	{ 0x0ef, 0x000020a0 },
+++	{ 0x03b, 0x000f07b0 },
+++	{ 0x03b, 0x000e0730 },
+++	{ 0x03b, 0x000d0020 },
+++	{ 0x03b, 0x000c0020 },
+++	{ 0x03b, 0x000b0760 },
+++	{ 0x03b, 0x000a0010 },
+++	{ 0x03b, 0x00090000 },
+++	{ 0x03b, 0x00080000 },
+++	{ 0x03b, 0x000787b0 },
+++	{ 0x03b, 0x00060fb0 },
+++	{ 0x03b, 0x0005ffa0 },
+++	{ 0x03b, 0x00040620 },
+++	{ 0x03b, 0x00037090 },
+++	{ 0x03b, 0x00020080 },
+++	{ 0x03b, 0x0001f060 },
+++	{ 0x03b, 0x0000ffb0 },
+++	{ 0x0ef, 0x000000a0 },
+++	{ 0x0fe, 0x00000000 },
+++	{ 0x018, 0x0000fc07 },
+++	{ 0x0fe, 0x00000000 },
+++	{ 0x0fe, 0x00000000 },
+++	{ 0x0fe, 0x00000000 },
+++	{ 0x0fe, 0x00000000 },
+++	{ 0x01e, 0x00000001 },
+++	{ 0x01f, 0x00080000 },
+++	{ 0x000, 0x00033e70 },
+++};
+++const u32 rtl92ee_hp_radioa_len = ARRAY_SIZE(rtl92ee_hp_radioa);
+++
+++const u32 rtl92ee_hp_radiob[][2] = {
+++	{ 0x07f, 0x00000082 },
+++	{ 0x081, 0x0003fc00 },
+++	{ 0x000, 0x00030000 },
+++	{ 0x008, 0x00008400 },
+++	{ 0x018, 0x00000407 },
+++	{ 0x019, 0x00000012 },
+++	{ 0x01b, 0x00000064 },
+++	{ 0x01e, 0x00080009 },
+++	{ 0x01f, 0x00000880 },
+++	{ 0x02f, 0x0001a060 },
+++	{ 0x03f, 0x00000000 },
+++	{ 0x042, 0x000060c0 },
+++	{ 0x057, 0x000d0000 },
+++	{ 0x058, 0x000be180 },
+++	{ 0x067, 0x00001552 },
+++	{ 0x07f, 0x00000082 },
+++	{ 0x081, 0x0003f000 },
+++	{ 0x083, 0x00000000 },
+++	{ 0x0df, 0x00000180 },
+++	{ 0x0ef, 0x000001a0 },
+++	{ 0x051, 0x00069545 },
+++	{ 0x052, 0x0007e42e },
+++	{ 0x053, 0x00000071 },
+++	{ 0x056, 0x00051ff3 },
+++	{ 0x035, 0x000000a8 },
+++	{ 0x035, 0x000001e0 },
+++	{ 0x035, 0x000002a8 },
+++	{ 0x036, 0x00001ca8 },
+++	{ 0x036, 0x00009c24 },
+++	{ 0x036, 0x00011c24 },
+++	{ 0x036, 0x00019c24 },
+++	{ 0x018, 0x00000c07 },
+++	{ 0x05a, 0x00048000 },
+++	{ 0x019, 0x000739d0 },
+++	{ 0x034, 0x0000a093 },
+++	{ 0x034, 0x0000908f },
+++	{ 0x034, 0x0000808c },
+++	{ 0x034, 0x0000704d },
+++	{ 0x034, 0x0000604a },
+++	{ 0x034, 0x00005047 },
+++	{ 0x034, 0x0000400a },
+++	{ 0x034, 0x00003007 },
+++	{ 0x034, 0x00002004 },
+++	{ 0x034, 0x00001001 },
+++	{ 0x034, 0x00000000 },
+++	{ 0x000, 0x00030159 },
+++	{ 0x084, 0x00068180 },
+++	{ 0x086, 0x0000010e },
+++	{ 0x087, 0x0004fd80 },
+++	{ 0x08e, 0x00065540 },
+++	{ 0x08f, 0x00088000 },
+++	{ 0x0ef, 0x000020a0 },
+++	{ 0x03b, 0x000f07b0 },
+++	{ 0x03b, 0x000e0730 },
+++	{ 0x03b, 0x000d0020 },
+++	{ 0x03b, 0x000c0020 },
+++	{ 0x03b, 0x000b0760 },
+++	{ 0x03b, 0x000a0010 },
+++	{ 0x03b, 0x00090000 },
+++	{ 0x03b, 0x00080000 },
+++	{ 0x03b, 0x000787b0 },
+++	{ 0x03b, 0x00060fb0 },
+++	{ 0x03b, 0x0005ffa0 },
+++	{ 0x03b, 0x00040620 },
+++	{ 0x03b, 0x00037090 },
+++	{ 0x03b, 0x00020080 },
+++	{ 0x03b, 0x0001f060 },
+++	{ 0x03b, 0x0000ffb0 },
+++	{ 0x0ef, 0x000000a0 },
+++	{ 0x000, 0x00010159 },
+++	{ 0x0fe, 0x00000000 },
+++	{ 0x0fe, 0x00000000 },
+++	{ 0x0fe, 0x00000000 },
+++	{ 0x0fe, 0x00000000 },
+++	{ 0x01e, 0x00000001 },
+++	{ 0x01f, 0x00080000 },
+++	{ 0x000, 0x00033e70 },
+++};
+++const u32 rtl92ee_hp_radiob_len = ARRAY_SIZE(rtl92ee_hp_radiob);
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c
++@@ -14,6 +14,7 @@
++ #include "dm.h"
++ #include "fw.h"
++ #include "led.h"
+++#include "board.h"
++ #include "hw.h"
++ #include "../pwrseqcmd.h"
++ #include "pwrseq.h"
++@@ -330,6 +331,9 @@
++ 	u8 bcnvalid_reg, txbc_reg;
++ 	u8 count = 0, dlbcn_count = 0;
++ 	bool b_recover = false;
+++
+++	if (rtlpriv->tx_locked)
+++		return;
++ 
++ 	/*Set REG_CR bit 8. DMA beacon by SW.*/
++ 	tmp_regcr = rtl_read_byte(rtlpriv, REG_CR + 1);
++@@ -1018,6 +1022,9 @@
++ 	u32 tmp32 = 0, count = 0;
++ 	u8 tmp8 = 0;
++ 
+++	if (rtl92ee_board_active())
+++		return;
+++
++ 	rtl_write_word(rtlpriv, REG_BACKDOOR_DBI_DATA, 0x78);
++ 	rtl_write_byte(rtlpriv, REG_BACKDOOR_DBI_DATA + 2, 0x2);
++ 	tmp8 = rtl_read_byte(rtlpriv, REG_BACKDOOR_DBI_DATA + 2);
++@@ -1362,7 +1369,8 @@
++ 	/* Must set this,
++ 	 * otherwise the rx sensitivity will be very pool. Maddest
++ 	 */
++-	rtl_set_rfreg(hw, RF90_PATH_A, 0xB1, RFREG_OFFSET_MASK, 0x54418);
+++	rtl_set_rfreg(hw, RF90_PATH_A, 0xB1, RFREG_OFFSET_MASK,
+++		      rtl92ee_board_active() ? 0x55418 : 0x54418);
++ 
++ 	/*Set Hardware(MAC default setting.)*/
++ 	_rtl92ee_hw_configure(hw);
++@@ -1382,7 +1390,8 @@
++ 
++ 	rtlpriv->rtlhal.being_init_adapter = false;
++ 
++-	if (ppsc->rfpwr_state == ERFON) {
+++	/* The calibration transmits */
+++	if (ppsc->rfpwr_state == ERFON && !rtlpriv->tx_locked) {
++ 		if (rtlphy->iqk_initialized) {
++ 			rtl92ee_phy_iq_calibrate(hw, true);
++ 		} else {
++@@ -1395,7 +1404,10 @@
++ 	if (rtlphy->rf_type == RF_2T2R)
++ 		rtlphy->rfpath_rx_enable[1] = true;
++ 
++-	efuse_one_byte_read(hw, 0x1FA, &tmp_u1b);
+++	/* PA bias trim, nothing set in an empty efuse */
+++	tmp_u1b = 0xff;
+++	if (!rtl92ee_board_active())
+++		efuse_one_byte_read(hw, 0x1FA, &tmp_u1b);
++ 	if (!(tmp_u1b & BIT(0))) {
++ 		rtl_set_rfreg(hw, RF90_PATH_A, 0x15, 0x0F, 0x05);
++ 		rtl_dbg(rtlpriv, COMP_INIT, DBG_LOUD, "PA BIAS path A\n");
++@@ -1417,6 +1429,9 @@
++ 	rtl92ee_dm_init(hw);
++ 
++ 	rtl_write_dword(rtlpriv, 0x4fc, 0);
+++
+++	if (rtl92ee_board_active())
+++		rtl92ee_board_hw_init_done(hw);
++ 
++ 	rtl_dbg(rtlpriv, COMP_INIT, DBG_LOUD,
++ 		"end of Rtl8192EE hw init %x\n", err);
++@@ -2191,6 +2206,9 @@
++ 	}
++ 	rtl_dbg(rtlpriv, COMP_INIT, DBG_LOUD, "VersionID = 0x%4x\n",
++ 		rtlhal->version);
+++	if (rtl92ee_board_probe(hw))
+++		goto done;
+++
++ 	tmp_u1b = rtl_read_byte(rtlpriv, REG_9346CR);
++ 	if (tmp_u1b & BIT(4)) {
++ 		rtl_dbg(rtlpriv, COMP_INIT, DBG_DMESG, "Boot from EEPROM\n");
++@@ -2206,6 +2224,7 @@
++ 	} else {
++ 		pr_err("Autoload ERR!!\n");
++ 	}
+++done:
++ 	_rtl92ee_hal_customized_behavior(hw);
++ 
++ 	rtlphy->rfpath_rx_enable[0] = true;
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/led.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/led.c
++@@ -5,6 +5,7 @@
++ #include "../pci.h"
++ #include "reg.h"
++ #include "led.h"
+++#include "board.h"
++ 
++ void rtl92ee_sw_led_on(struct ieee80211_hw *hw, enum rtl_led_pin pin)
++ {
++@@ -90,6 +91,10 @@
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	struct rtl_ps_ctl *ppsc = rtl_psc(rtl_priv(hw));
++ 
+++	/* No LED here, and switching it would drive the other GPIOs too */
+++	if (rtl92ee_board_active())
+++		return;
+++
++ 	if ((ppsc->rfoff_reason > RF_CHANGE_BY_PS) &&
++ 	    (ledaction == LED_CTL_TX ||
++ 	     ledaction == LED_CTL_RX ||
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/phy.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/phy.c
++@@ -10,6 +10,7 @@
++ #include "rf.h"
++ #include "dm.h"
++ #include "table.h"
+++#include "board.h"
++ 
++ static u32 _rtl92ee_phy_rf_serial_read(struct ieee80211_hw *hw,
++ 				       enum radio_path rfpath, u32 offset);
++@@ -233,6 +234,9 @@
++ 	crystal_cap = rtlpriv->efuse.eeprom_crystalcap & 0x3F;
++ 	rtl_set_bbreg(hw, REG_MAC_PHY_CTRL, 0xFFF000,
++ 		      (crystal_cap | (crystal_cap << 6)));
+++
+++	if (rtl92ee_board_active())
+++		rtl92ee_board_bb_config(hw);
++ 	return rtstatus;
++ }
++ 
++@@ -652,8 +656,16 @@
++ 	ptrarray = RTL8192EE_MAC_ARRAY;
++ 	rtl_dbg(rtlpriv, COMP_INIT, DBG_LOUD,
++ 		"Img:RTL8192EE_MAC_ARRAY LEN %d\n", arraylength);
++-	for (i = 0; i < arraylength; i = i + 2)
+++	for (i = 0; i < arraylength; i = i + 2) {
+++		/* The vendor driver of this board leaves these three alone */
+++		if (rtl92ee_board_active() &&
+++		    (ptrarray[i] == 0x011 || ptrarray[i] == 0x012 ||
+++		     ptrarray[i] == 0x014))
+++			continue;
++ 		rtl_write_byte(rtlpriv, ptrarray[i], (u8)ptrarray[i + 1]);
+++	}
+++	if (rtl92ee_board_active())
+++		rtl_write_byte(rtlpriv, 0x609, 0x28);
++ 	return true;
++ }
++ 
++@@ -672,6 +684,19 @@
++ 	u16 len;
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	u32 v1 = 0, v2 = 0;
+++
+++	if (rtl92ee_board_active()) {
+++		const u32 (*tab)[2] = rtl92ee_hp_phy_reg;
+++
+++		len = rtl92ee_hp_phy_reg_len;
+++		if (configtype == BASEBAND_CONFIG_AGC_TAB) {
+++			tab = rtl92ee_hp_agc_tab;
+++			len = rtl92ee_hp_agc_tab_len;
+++		}
+++		for (i = 0; i < len; i++)
+++			_rtl92ee_config_bb_reg(hw, tab[i][0], tab[i][1]);
+++		return true;
+++	}
++ 
++ 	if (configtype == BASEBAND_CONFIG_PHY_REG) {
++ 		len = RTL8192EE_PHY_REG_ARRAY_LEN;
++@@ -897,6 +922,20 @@
++ 	u32 *array;
++ 	u16 len;
++ 	u32 v1 = 0, v2 = 0;
+++
+++	if (rtl92ee_board_active()) {
+++		if (rfpath == RF90_PATH_A)
+++			for (i = 0; i < rtl92ee_hp_radioa_len; i++)
+++				_rtl92ee_config_rf_radio_a(hw,
+++						rtl92ee_hp_radioa[i][0],
+++						rtl92ee_hp_radioa[i][1]);
+++		else if (rfpath == RF90_PATH_B)
+++			for (i = 0; i < rtl92ee_hp_radiob_len; i++)
+++				_rtl92ee_config_rf_radio_b(hw,
+++						rtl92ee_hp_radiob[i][0],
+++						rtl92ee_hp_radiob[i][1]);
+++		return true;
+++	}
++ 
++ 	switch (rfpath) {
++ 	case RF90_PATH_A:
++@@ -1576,6 +1615,11 @@
++ 	struct rtl_phy *rtlphy = &rtl_priv(hw)->phy;
++ 	enum radio_path rfpath;
++ 
+++	if (rtl92ee_board_active()) {
+++		rtl92ee_board_set_txpower(hw, channel);
+++		return;
+++	}
+++
++ 	if (!rtlefuse->txpwr_fromeprom)
++ 		return;
++ 	for (rfpath = RF90_PATH_A; rfpath < rtlphy->num_total_rfpath;
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/sw.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/sw.c
++@@ -13,6 +13,7 @@
++ #include "trx.h"
++ #include "led.h"
++ #include "table.h"
+++#include "board.h"
++ 
++ #include "../btcoexist/rtl_btc.h"
++ 
++@@ -70,7 +71,9 @@
++ 
++ 	rtl92ee_bt_reg_init(hw);
++ 	rtlpci->msi_support = rtlpriv->cfg->mod_params->msi_support;
++-	rtlpriv->btcoexist.btc_ops = rtl_btc_get_ops_pointer();
+++	/* No Bluetooth on this board */
+++	if (!rtl92ee_board_active())
+++		rtlpriv->btcoexist.btc_ops = rtl_btc_get_ops_pointer();
++ 
++ 	rtlpriv->dm.dm_initialgain_enable = true;
++ 	rtlpriv->dm.dm_flag = 0;
++@@ -122,6 +125,16 @@
++ 	 */
++ 	rtl92ee_init_aspm_vars(hw);
++ 
+++	/* The host bridge is not known to support any of this */
+++	if (rtl92ee_board_active()) {
+++		rtlpriv->psc.inactiveps = false;
+++		rtlpriv->psc.swctrl_lps = false;
+++		rtlpriv->psc.fwctrl_lps = false;
+++		rtlpci->msi_support = false;
+++		rtlpci->const_pci_aspm = 0;
+++		rtlpci->const_support_pciaspm = 0;
+++	}
+++
++ 	if (rtlpriv->psc.reg_fwctrl_lps == 1)
++ 		rtlpriv->psc.fwctrl_psmode = FW_PS_MIN_MODE;
++ 	else if (rtlpriv->psc.reg_fwctrl_lps == 2)
++@@ -173,10 +186,11 @@
++ /* get bt coexist status */
++ static bool rtl92ee_get_btc_status(void)
++ {
++-	return true;
+++	return !rtl92ee_board_active();
++ }
++ 
++ static const struct rtl_hal_ops rtl8192ee_hal_ops = {
+++	.init_wiphy = rtl92ee_board_init_wiphy,
++ 	.init_sw_vars = rtl92ee_init_sw_vars,
++ 	.deinit_sw_vars = rtl92ee_deinit_sw_vars,
++ 	.read_eeprom_info = rtl92ee_read_eeprom_info,
++--- a/drivers/net/wireless/realtek/rtlwifi/wifi.h
+++++ b/drivers/net/wireless/realtek/rtlwifi/wifi.h
++@@ -2158,6 +2158,8 @@
++ };
++ 
++ struct rtl_hal_ops {
+++	/* Last changes to the wiphy before it is registered, optional */
+++	void (*init_wiphy)(struct ieee80211_hw *hw);
++ 	int (*init_sw_vars)(struct ieee80211_hw *hw);
++ 	void (*deinit_sw_vars)(struct ieee80211_hw *hw);
++ 	void (*read_chip_version)(struct ieee80211_hw *hw);
++@@ -2692,6 +2694,9 @@
++ 	struct rtl_debug dbg;
++ 	int max_fw_size;
++ 
+++	/* Nothing may be sent, set and cleared by the chip driver */
+++	bool tx_locked;
+++
++ 	/* hal_cfg : for diff cards
++ 	 * intf_ops : for diff interrface usb/pcie
++ 	 */
+diff --git a/package/kernel/mac80211/patches/rtl/122-rtlwifi-8192ee-gapm-7100e-tx-arm.patch b/package/kernel/mac80211/patches/rtl/122-rtlwifi-8192ee-gapm-7100e-tx-arm.patch
+new file mode 100644
+index 0000000000..1c9d435f39
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/122-rtlwifi-8192ee-gapm-7100e-tx-arm.patch
+@@ -0,0 +1,591 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: transmit build for the GAPM-7100E
++
++DRAFT, compile-tested only. The transmitter still starts locked. Writing 1 to
++debugfs tx_arm opens it, only on this board, with a power plan loaded through
++tx_plan and while the radio is off. The plan holds the factory indexes as
++upper limits; no thermal tracking. The IQ calibration is the one of the vendor
++driver, which switches the external PA off first.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.c
++@@ -20,6 +20,7 @@
++ #include "def.h"
++ #include "phy.h"
++ #include "board.h"
+++#include "txplan.h"
++ 
++ #define XCAP_DEFAULT	0x20
++ 
++@@ -30,6 +31,7 @@
++ 	bool power_open;
++ 	/* Serialises the read-modify-write of partial register writes */
++ 	spinlock_t lock;
+++	struct rtl92ee_txplan plan;
++ } board;
++ 
++ static const u16 power_regs[] = {
++@@ -221,7 +223,303 @@
++ 		rtl_write_byte(rtlpriv, REG_TXPAUSE, 0);
++ }
++ 
+++/*
+++ * Every rate of a group gets the same index, without the additional offsets
+++ * per rate of the vendor driver. No thermal compensation either.
+++ */
++ void rtl92ee_board_set_txpower(struct ieee80211_hw *hw, u8 channel)
++ {
++-	board_apply_lock(rtl_priv(hw));
++-}
+++	struct rtl_priv *rtlpriv = rtl_priv(hw);
+++	u32 cck[2] = {}, ofdm[2] = {}, ht[2] = {};
+++	int i;
+++
+++	if (!rtlpriv->tx_locked &&
+++	    rtlpriv->phy.current_chan_bw == HT_CHANNEL_WIDTH_20) {
+++		for (i = 0; i < 2; i++) {
+++			cck[i] = 0x01010101 *
+++				rtl92ee_txplan_idx(&board.plan, channel,
+++						   TXPLAN_CCK, i);
+++			ofdm[i] = 0x01010101 *
+++				rtl92ee_txplan_idx(&board.plan, channel,
+++						   TXPLAN_OFDM, i);
+++			ht[i] = 0x01010101 *
+++				rtl92ee_txplan_idx(&board.plan, channel,
+++						   TXPLAN_HT20, i);
+++		}
+++	}
+++
+++	board.power_open = true;
+++	rtl_write_dword(rtlpriv, RTXAGC_A_CCK1_MCS32, cck[0] & 0xff00);
+++	rtl_write_dword(rtlpriv, RTXAGC_B_CCK11_A_CCK2_11,
+++			(cck[0] & 0xffffff00) | (cck[1] & 0xff));
+++	rtl_write_dword(rtlpriv, RTXAGC_B_CCK1_55_MCS32, cck[1] & 0xffffff00);
+++
+++	rtl_write_dword(rtlpriv, RTXAGC_A_RATE18_06, ofdm[0]);
+++	rtl_write_dword(rtlpriv, RTXAGC_A_RATE54_24, ofdm[0]);
+++	rtl_write_dword(rtlpriv, RTXAGC_B_RATE18_06, ofdm[1]);
+++	rtl_write_dword(rtlpriv, RTXAGC_B_RATE54_24, ofdm[1]);
+++
+++	rtl_write_dword(rtlpriv, RTXAGC_A_MCS03_MCS00, ht[0]);
+++	rtl_write_dword(rtlpriv, RTXAGC_A_MCS07_MCS04, ht[0]);
+++	rtl_write_dword(rtlpriv, RTXAGC_A_MCS11_MCS08, ht[0]);
+++	rtl_write_dword(rtlpriv, RTXAGC_A_MCS15_MCS12, ht[0]);
+++	rtl_write_dword(rtlpriv, RTXAGC_B_MCS03_MCS00, ht[1]);
+++	rtl_write_dword(rtlpriv, RTXAGC_B_MCS07_MCS04, ht[1]);
+++	rtl_write_dword(rtlpriv, RTXAGC_B_MCS11_MCS08, ht[1]);
+++	rtl_write_dword(rtlpriv, RTXAGC_B_MCS15_MCS12, ht[1]);
+++	board.power_open = false;
+++}
+++
+++/*
+++ * IQ calibration of the vendor driver for this chip. Other than the code in
+++ * phy.c it takes the control of the external PA and LNA away from the
+++ * baseband first, so that the calibration tone does not reach the antennas
+++ * amplified, and it uses other gain settings.
+++ */
+++void rtl92ee_board_iqk_pins(struct ieee80211_hw *hw)
+++{
+++	rtl_set_bbreg(hw, RFPGA0_XCD_RFINTERFACESW, MASKDWORD, 0x55204200);
+++	rtl_set_bbreg(hw, 0x930, 0x0000000f, 7);
+++	rtl_set_bbreg(hw, 0x930, 0x0f000000, 7);
+++	rtl_set_bbreg(hw, 0x938, 0x0000000f, 7);
+++	rtl_set_bbreg(hw, 0x938, 0x0f000000, 7);
+++	rtl_set_bbreg(hw, 0x92c, MASKDWORD, 0);
+++}
+++
+++static void iqk_enter(struct ieee80211_hw *hw)
+++{
+++	rtl_set_bbreg(hw, RFPGA0_IQK, 0xffffff00, 0x808000);
+++}
+++
+++static void iqk_leave(struct ieee80211_hw *hw)
+++{
+++	rtl_set_bbreg(hw, RFPGA0_IQK, 0xffffff00, 0);
+++}
+++
+++static void iqk_lut(struct ieee80211_hw *hw, enum radio_path path, u32 rck,
+++		    u32 pa)
+++{
+++	rtl_set_rfreg(hw, path, RF_WE_LUT, RFREG_OFFSET_MASK, 0x800a0);
+++	rtl_set_rfreg(hw, path, RF_RCK_OS, RFREG_OFFSET_MASK, rck);
+++	rtl_set_rfreg(hw, path, RF_TXPA_G1, RFREG_OFFSET_MASK, 0x0000f);
+++	rtl_set_rfreg(hw, path, RF_TXPA_G2, RFREG_OFFSET_MASK, pa);
+++}
+++
+++/* Runs one step. "rx" selects the RX tone, results are in 0xe94 to 0xecc */
+++static void iqk_shot(struct ieee80211_hw *hw, enum radio_path path, bool rx,
+++		     u32 tx_pi, u32 rx_pi, u32 agc_rsp)
+++{
+++	bool b = path == RF90_PATH_B;
+++
+++	rtl_set_bbreg(hw, RTX_IQK_TONE_A, MASKDWORD,
+++		      !b && !rx ? 0x18008c1c : 0x38008c1c);
+++	rtl_set_bbreg(hw, RRX_IQK_TONE_A, MASKDWORD,
+++		      !b && rx ? 0x18008c1c : 0x38008c1c);
+++	rtl_set_bbreg(hw, RTX_IQK_TONE_B, MASKDWORD,
+++		      b && !rx ? 0x18008c1c : 0x38008c1c);
+++	rtl_set_bbreg(hw, RRX_IQK_TONE_B, MASKDWORD,
+++		      b && rx ? 0x18008c1c : 0x38008c1c);
+++	rtl_set_bbreg(hw, b ? RTX_IQK_PI_B : RTX_IQK_PI_A, MASKDWORD, tx_pi);
+++	rtl_set_bbreg(hw, b ? RRX_IQK_PI_B : RRX_IQK_PI_A, MASKDWORD, rx_pi);
+++	rtl_set_bbreg(hw, RIQK_AGC_RSP, MASKDWORD, agc_rsp);
+++	rtl_set_bbreg(hw, RIQK_AGC_PTS, MASKDWORD, b ? 0xfa000000 : 0xf9000000);
+++	rtl_set_bbreg(hw, RIQK_AGC_PTS, MASKDWORD, 0xf8000000);
+++	mdelay(10);
+++}
+++
+++static bool iqk_tx_ok(struct ieee80211_hw *hw, enum radio_path path,
+++		      u32 *x, u32 *y)
+++{
+++	bool b = path == RF90_PATH_B;
+++	u32 status = rtl_get_bbreg(hw, 0xeac, MASKDWORD);
+++
+++	*x = rtl_get_bbreg(hw, b ? 0xeb4 : 0xe94, 0x03ff0000);
+++	*y = rtl_get_bbreg(hw, b ? 0xebc : 0xe9c, 0x03ff0000);
+++
+++	return !(status & (b ? BIT(31) : BIT(28))) && *x != 0x142 && *y != 0x42;
+++}
+++
+++u8 rtl92ee_board_iqk_tx(struct ieee80211_hw *hw, enum radio_path path)
+++{
+++	u32 x, y;
+++
+++	iqk_leave(hw);
+++	rtl_set_rfreg(hw, path, 0xdf, RFREG_OFFSET_MASK, 0x180);
+++	iqk_lut(hw, path, 0x20000, 0x07f77);
+++	iqk_enter(hw);
+++	iqk_shot(hw, path, false, 0x82140303, 0x68160000, 0x00462911);
+++
+++	return iqk_tx_ok(hw, path, &x, &y) ? 0x01 : 0;
+++}
+++
+++u8 rtl92ee_board_iqk_rx(struct ieee80211_hw *hw, enum radio_path path)
+++{
+++	bool b = path == RF90_PATH_B;
+++	u32 x, y, status;
+++	u8 ret = 0;
+++
+++	/* TX imbalance in the RX calibration setup */
+++	iqk_leave(hw);
+++	iqk_lut(hw, path, 0x30000, 0xf1173);
+++	iqk_lut(hw, b ? RF90_PATH_A : RF90_PATH_B, 0x30000, 0xf1173);
+++	rtl_set_rfreg(hw, path, 0xdf, RFREG_OFFSET_MASK, 0x980);
+++	rtl_set_rfreg(hw, path, 0x56, RFREG_OFFSET_MASK, 0x51100);
+++	iqk_enter(hw);
+++	rtl_set_bbreg(hw, RTX_IQK, MASKDWORD, 0x01007c00);
+++	rtl_set_bbreg(hw, RRX_IQK, MASKDWORD, 0x01004800);
+++	iqk_shot(hw, path, false, 0x8216031f, 0x6816031f, 0x0046a911);
+++	if (!iqk_tx_ok(hw, path, &x, &y))
+++		goto out;
+++	ret = 0x01;
+++	rtl_set_bbreg(hw, RTX_IQK, MASKDWORD, 0x80007c00 | x << 16 | y);
+++
+++	/* RX imbalance */
+++	iqk_leave(hw);
+++	iqk_lut(hw, path, 0x30000, 0xf7ff2);
+++	iqk_lut(hw, b ? RF90_PATH_A : RF90_PATH_B, 0x30000, 0xf7ff2);
+++	rtl_set_rfreg(hw, path, 0xdf, RFREG_OFFSET_MASK, 0x980);
+++	rtl_set_rfreg(hw, path, 0x56, RFREG_OFFSET_MASK, 0x510e0);
+++	iqk_enter(hw);
+++	rtl_set_bbreg(hw, RRX_IQK, MASKDWORD, 0x01004800);
+++	iqk_shot(hw, path, true, 0x821608ff, 0x281608ff, 0x0046a891);
+++
+++	status = rtl_get_bbreg(hw, 0xeac, MASKDWORD);
+++	x = rtl_get_bbreg(hw, b ? 0xec4 : 0xea4, 0x03ff0000);
+++	y = rtl_get_bbreg(hw, b ? 0xecc : 0xeac, 0x03ff0000);
+++	if (!(status & (b ? BIT(30) : BIT(27))) && x != 0x132 && y != 0x36)
+++		ret = 0x03;
+++out:
+++	iqk_leave(hw);
+++	rtl_set_rfreg(hw, path, 0xdf, RFREG_OFFSET_MASK, 0x180);
+++	return ret;
+++}
+++
+++static ssize_t tx_plan_write(struct file *file, const char __user *ubuf,
+++			     size_t count, loff_t *ppos)
+++{
+++	struct ieee80211_hw *hw = file_inode(file)->i_private;
+++	struct rtl_priv *rtlpriv = rtl_priv(hw);
+++	struct rtl92ee_txplan plan;
+++	int ret = count;
+++	char *buf;
+++
+++	if (*ppos || count > 512)
+++		return -EINVAL;
+++	buf = memdup_user_nul(ubuf, count);
+++	if (IS_ERR(buf))
+++		return PTR_ERR(buf);
+++	if (strlen(buf) != count || !rtl92ee_txplan_parse(buf, &plan)) {
+++		kfree(buf);
+++		return -EINVAL;
+++	}
+++	kfree(buf);
+++
+++	mutex_lock(&rtlpriv->locks.conf_mutex);
+++	if (!rtlpriv->tx_locked) {
+++		ret = -EBUSY;
+++	} else {
+++		board.plan = plan;
+++		/* Used from the next start of the radio on */
+++		rtlpriv->efuse.crystalcap = plan.xcap;
+++		rtlpriv->efuse.eeprom_crystalcap = plan.xcap;
+++	}
+++	mutex_unlock(&rtlpriv->locks.conf_mutex);
+++
+++	return ret;
+++}
+++
+++static int tx_plan_show(struct seq_file *m, void *v)
+++{
+++	struct ieee80211_hw *hw = m->private;
+++	struct rtl_priv *rtlpriv = rtl_priv(hw);
+++	struct rtl92ee_txplan plan;
+++	int ch, g;
+++
+++	mutex_lock(&rtlpriv->locks.conf_mutex);
+++	plan = board.plan;
+++	seq_printf(m, "lock %s, plan %s, backoff %u, xcap %u\n",
+++		   rtlpriv->tx_locked ? "on" : "off",
+++		   plan.valid ? "loaded" : "missing", plan.backoff,
+++		   rtlpriv->efuse.crystalcap);
+++	mutex_unlock(&rtlpriv->locks.conf_mutex);
+++
+++	if (!plan.valid)
+++		return 0;
+++	seq_puts(m, "ch: CCK A B, OFDM A B, HT20 A B (backoff applied)\n");
+++	for (ch = 1; ch <= TXPLAN_CHANNELS; ch++) {
+++		seq_printf(m, "%d:", ch);
+++		for (g = 0; g < TXPLAN_GROUPS; g++)
+++			seq_printf(m, " %u %u",
+++				   rtl92ee_txplan_idx(&plan, ch, g, 0),
+++				   rtl92ee_txplan_idx(&plan, ch, g, 1));
+++		seq_puts(m, "\n");
+++	}
+++	return 0;
+++}
+++
+++static int tx_plan_open(struct inode *inode, struct file *file)
+++{
+++	return single_open(file, tx_plan_show, inode->i_private);
+++}
+++
+++static const struct file_operations tx_plan_fops = {
+++	.owner = THIS_MODULE,
+++	.open = tx_plan_open,
+++	.read = seq_read,
+++	.write = tx_plan_write,
+++	.llseek = seq_lseek,
+++	.release = single_release,
+++};
+++
+++/*
+++ * "1" opens the lock, only with a plan and while the radio is off, so that
+++ * the next start sets up everything. "0" locks at any time.
+++ */
+++static ssize_t tx_arm_write(struct file *file, const char __user *ubuf,
+++			    size_t count, loff_t *ppos)
+++{
+++	struct ieee80211_hw *hw = file->private_data;
+++	struct rtl_priv *rtlpriv = rtl_priv(hw);
+++	bool arm;
+++	int ret;
+++
+++	ret = kstrtobool_from_user(ubuf, count, &arm);
+++	if (ret)
+++		return ret;
+++
+++	mutex_lock(&rtlpriv->locks.conf_mutex);
+++	if (!arm) {
+++		WRITE_ONCE(rtlpriv->tx_locked, true);
+++		if (!is_hal_stop(rtl_hal(rtlpriv)))
+++			board_apply_lock(rtlpriv);
+++		pr_info("rtl8192ee: TX locked again\n");
+++	} else if (!board.active || !board.plan.valid) {
+++		ret = -EPERM;
+++	} else if (!is_hal_stop(rtl_hal(rtlpriv))) {
+++		ret = -EBUSY;
+++	} else {
+++		rtlpriv->phy.iqk_initialized = false;
+++		WRITE_ONCE(rtlpriv->tx_locked, false);
+++		pr_info("rtl8192ee: TX ARMED\n");
+++	}
+++	mutex_unlock(&rtlpriv->locks.conf_mutex);
+++
+++	return ret ? ret : count;
+++}
+++
+++static const struct file_operations tx_arm_fops = {
+++	.owner = THIS_MODULE,
+++	.open = simple_open,
+++	.write = tx_arm_write,
+++};
+++
+++void rtl92ee_board_debugfs(struct ieee80211_hw *hw)
+++{
+++	if (!board.active)
+++		return;
+++
+++	debugfs_create_file("tx_plan", 0600, hw->wiphy->debugfsdir, hw,
+++			    &tx_plan_fops);
+++	debugfs_create_file("tx_arm", 0200, hw->wiphy->debugfsdir, hw,
+++			    &tx_arm_fops);
+++}
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.h
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.h
++@@ -23,5 +23,9 @@
++ void rtl92ee_board_bb_config(struct ieee80211_hw *hw);
++ void rtl92ee_board_hw_init_done(struct ieee80211_hw *hw);
++ void rtl92ee_board_set_txpower(struct ieee80211_hw *hw, u8 channel);
+++void rtl92ee_board_debugfs(struct ieee80211_hw *hw);
+++void rtl92ee_board_iqk_pins(struct ieee80211_hw *hw);
+++u8 rtl92ee_board_iqk_tx(struct ieee80211_hw *hw, enum radio_path path);
+++u8 rtl92ee_board_iqk_rx(struct ieee80211_hw *hw, enum radio_path path);
++ 
++ #endif
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/phy.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/phy.c
++@@ -2539,7 +2539,17 @@
++ 		0x870, 0x860,
++ 		0x864, 0x800
++ 	};
+++	static const u32 board_bb_reg[IQK_BB_REG_NUM] = {
+++		ROFDM0_TRXPATHENABLE, ROFDM0_TRMUXPAR,
+++		RFPGA0_XCD_RFINTERFACESW, 0xb68, 0xb6c,
+++		0x92c, 0x930,
+++		0x938, 0x800
+++	};
++ 	const u32 retrycount = 2;
+++	bool board = rtl92ee_board_active();
+++
+++	if (board)
+++		memcpy(iqk_bb_reg, board_bb_reg, sizeof(iqk_bb_reg));
++ 
++ 	if (t == 0) {
++ 		_rtl92ee_phy_save_adda_registers(hw, adda_reg,
++@@ -2558,12 +2568,17 @@
++ 	rtl_set_bbreg(hw, RFPGA0_RFMOD, BIT(24), 0x00);
++ 	rtl_set_bbreg(hw, ROFDM0_TRXPATHENABLE, MASKDWORD, 0x03a05600);
++ 	rtl_set_bbreg(hw, ROFDM0_TRMUXPAR, MASKDWORD, 0x000800e4);
++-	rtl_set_bbreg(hw, RFPGA0_XCD_RFINTERFACESW, MASKDWORD, 0x22208200);
++-
++-	rtl_set_bbreg(hw, RFPGA0_XAB_RFINTERFACESW, BIT(10), 0x01);
++-	rtl_set_bbreg(hw, RFPGA0_XAB_RFINTERFACESW, BIT(26), 0x01);
++-	rtl_set_bbreg(hw, RFPGA0_XA_RFINTERFACEOE, BIT(10), 0x01);
++-	rtl_set_bbreg(hw, RFPGA0_XB_RFINTERFACEOE, BIT(10), 0x01);
+++	if (board) {
+++		rtl92ee_board_iqk_pins(hw);
+++	} else {
+++		rtl_set_bbreg(hw, RFPGA0_XCD_RFINTERFACESW, MASKDWORD,
+++			      0x22208200);
+++
+++		rtl_set_bbreg(hw, RFPGA0_XAB_RFINTERFACESW, BIT(10), 0x01);
+++		rtl_set_bbreg(hw, RFPGA0_XAB_RFINTERFACESW, BIT(26), 0x01);
+++		rtl_set_bbreg(hw, RFPGA0_XA_RFINTERFACEOE, BIT(10), 0x01);
+++		rtl_set_bbreg(hw, RFPGA0_XB_RFINTERFACEOE, BIT(10), 0x01);
+++	}
++ 
++ 	_rtl92ee_phy_mac_setting_calibration(hw, iqk_mac_reg,
++ 					     rtlphy->iqk_mac_backup);
++@@ -2574,7 +2589,8 @@
++ 	rtl_set_bbreg(hw, RRX_IQK, MASKDWORD, 0x01004800);
++ 
++ 	for (i = 0 ; i < retrycount ; i++) {
++-		patha_ok = _rtl92ee_phy_path_a_iqk(hw, is2t);
+++		patha_ok = board ? rtl92ee_board_iqk_tx(hw, RF90_PATH_A) :
+++				   _rtl92ee_phy_path_a_iqk(hw, is2t);
++ 
++ 		if (patha_ok == 0x01) {
++ 			rtl_dbg(rtlpriv, COMP_RF, DBG_LOUD,
++@@ -2594,7 +2610,8 @@
++ 	}
++ 
++ 	for (i = 0 ; i < retrycount ; i++) {
++-		patha_ok = _rtl92ee_phy_path_a_rx_iqk(hw, is2t);
+++		patha_ok = board ? rtl92ee_board_iqk_rx(hw, RF90_PATH_A) :
+++				   _rtl92ee_phy_path_a_rx_iqk(hw, is2t);
++ 
++ 		if (patha_ok == 0x03) {
++ 			rtl_dbg(rtlpriv, COMP_RF, DBG_LOUD,
++@@ -2628,7 +2645,9 @@
++ 		rtl_set_bbreg(hw, RRX_IQK, MASKDWORD, 0x01004800);
++ 
++ 		for (i = 0 ; i < retrycount ; i++) {
++-			pathb_ok = _rtl92ee_phy_path_b_iqk(hw);
+++			pathb_ok = board ?
+++				   rtl92ee_board_iqk_tx(hw, RF90_PATH_B) :
+++				   _rtl92ee_phy_path_b_iqk(hw);
++ 			if (pathb_ok == 0x01) {
++ 				rtl_dbg(rtlpriv, COMP_RF, DBG_LOUD,
++ 					"Path B Tx IQK Success!!\n");
++@@ -2648,7 +2667,9 @@
++ 		}
++ 
++ 		for (i = 0 ; i < retrycount ; i++) {
++-			pathb_ok = _rtl92ee_phy_path_b_rx_iqk(hw, is2t);
+++			pathb_ok = board ?
+++				   rtl92ee_board_iqk_rx(hw, RF90_PATH_B) :
+++				   _rtl92ee_phy_path_b_rx_iqk(hw, is2t);
++ 			if (pathb_ok == 0x03) {
++ 				rtl_dbg(rtlpriv, COMP_RF, DBG_LOUD,
++ 					"Path B Rx IQK Success!!\n");
++@@ -2694,7 +2715,7 @@
++ 		rtl_set_bbreg(hw, 0xc50, MASKBYTE0, 0x50);
++ 		rtl_set_bbreg(hw, 0xc50, MASKBYTE0, tmp_0xc50);
++ 		if (is2t) {
++-			rtl_set_bbreg(hw, 0xc50, MASKBYTE0, 0x50);
+++			rtl_set_bbreg(hw, 0xc58, MASKBYTE0, 0x50);
++ 			rtl_set_bbreg(hw, 0xc58, MASKBYTE0, tmp_0xc58);
++ 		}
++ 
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/sw.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/sw.c
++@@ -381,10 +381,20 @@
++ 
++ static SIMPLE_DEV_PM_OPS(rtlwifi_pm_ops, rtl_pci_suspend, rtl_pci_resume);
++ 
+++static int rtl92ee_pci_probe(struct pci_dev *pdev,
+++			     const struct pci_device_id *id)
+++{
+++	int err = rtl_pci_probe(pdev, id);
+++
+++	if (!err)
+++		rtl92ee_board_debugfs(pci_get_drvdata(pdev));
+++	return err;
+++}
+++
++ static struct pci_driver rtl92ee_driver = {
++ 	.name = KBUILD_MODNAME,
++ 	.id_table = rtl92ee_pci_ids,
++-	.probe = rtl_pci_probe,
+++	.probe = rtl92ee_pci_probe,
++ 	.remove = rtl_pci_disconnect,
++ 	.driver.pm = &rtlwifi_pm_ops,
++ };
++--- /dev/null
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/txplan.h
++@@ -0,0 +1,121 @@
+++/* SPDX-License-Identifier: GPL-2.0 */
+++/*
+++ * Copyright (C) 2026 Dongwon Shin
+++ * Written with AI assistance: code by Claude (Anthropic).
+++ */
+++
+++#ifndef __RTL92EE_TXPLAN_H__
+++#define __RTL92EE_TXPLAN_H__
+++
+++/*
+++ * TX power plan of the GAPM-7100E, one text line:
+++ *
+++ *   backoff=N xcap=X 1=CA,CB,OA,OB,HA,HB 2=... ... 11=...
+++ *
+++ * CA and CB are the CCK, OA and OB the OFDM, HA and HB the HT20 power indexes
+++ * of paths A and B, as the vendor driver derives them from the factory data.
+++ * They are upper limits: the driver writes the value less backoff for every
+++ * rate of the group and never more.
+++ */
+++
+++#define TXPLAN_CHANNELS		11
+++#define TXPLAN_MAX_IDX		63
+++#define TXPLAN_MAX_BACKOFF	40
+++#define TXPLAN_MAX_XCAP		62
+++
+++enum txplan_group {
+++	TXPLAN_CCK,
+++	TXPLAN_OFDM,
+++	TXPLAN_HT20,
+++	TXPLAN_GROUPS
+++};
+++
+++struct rtl92ee_txplan {
+++	bool valid;
+++	u8 backoff;
+++	u8 xcap;
+++	u8 idx[TXPLAN_CHANNELS][TXPLAN_GROUPS][2];
+++};
+++
+++/* One or two digits, no leading zero, then the character "end" */
+++static inline bool txplan_num(const char **s, char end, u8 min, u8 max, u8 *out)
+++{
+++	const char *p = *s;
+++	unsigned int v;
+++
+++	if (*p < '0' || *p > '9')
+++		return false;
+++	v = *p++ - '0';
+++	if (v && *p >= '0' && *p <= '9')
+++		v = v * 10 + *p++ - '0';
+++	if (*p != end || v < min || v > max)
+++		return false;
+++	*out = v;
+++	*s = p + (end != '\0');
+++	return true;
+++}
+++
+++static inline bool txplan_word(const char **s, const char *word)
+++{
+++	const char *p = *s;
+++
+++	while (*word)
+++		if (*p++ != *word++)
+++			return false;
+++	*s = p;
+++	return true;
+++}
+++
+++/* Accepts the exact format above with at most one newline at the end */
+++static inline bool rtl92ee_txplan_parse(const char *s,
+++					struct rtl92ee_txplan *plan)
+++{
+++	struct rtl92ee_txplan new = {};
+++	u8 ch, i, num;
+++
+++	if (!txplan_word(&s, "backoff=") ||
+++	    !txplan_num(&s, ' ', 0, TXPLAN_MAX_BACKOFF, &new.backoff) ||
+++	    !txplan_word(&s, "xcap=") ||
+++	    !txplan_num(&s, ' ', 1, TXPLAN_MAX_XCAP, &new.xcap))
+++		return false;
+++
+++	for (ch = 1; ch <= TXPLAN_CHANNELS; ch++) {
+++		if (!txplan_num(&s, '=', ch, ch, &num))
+++			return false;
+++		for (i = 0; i < 6; i++) {
+++			char end = i < 5 ? ',' : ' ';
+++
+++			if (i == 5 && ch == TXPLAN_CHANNELS) {
+++				if (!txplan_num(&s, '\n', 1, TXPLAN_MAX_IDX,
+++						&num) &&
+++				    !txplan_num(&s, '\0', 1, TXPLAN_MAX_IDX,
+++						&num))
+++					return false;
+++			} else if (!txplan_num(&s, end, 1, TXPLAN_MAX_IDX,
+++					       &num)) {
+++				return false;
+++			}
+++			new.idx[ch - 1][i / 2][i % 2] = num;
+++		}
+++	}
+++	if (*s)
+++		return false;
+++
+++	new.valid = true;
+++	*plan = new;
+++	return true;
+++}
+++
+++/* Index to write, 0 (the lowest power) for anything the plan does not cover */
+++static inline u8 rtl92ee_txplan_idx(const struct rtl92ee_txplan *plan, u8 ch,
+++				    enum txplan_group group, u8 path)
+++{
+++	u8 idx;
+++
+++	if (!plan->valid || ch < 1 || ch > TXPLAN_CHANNELS || path > 1)
+++		return 0;
+++	idx = plan->idx[ch - 1][group][path];
+++	return idx > plan->backoff ? idx - plan->backoff : 0;
+++}
+++
+++#endif
+diff --git a/package/kernel/mac80211/patches/rtl/123-rtlwifi-8192ee-gapm-7100e-regs.patch b/package/kernel/mac80211/patches/rtl/123-rtlwifi-8192ee-gapm-7100e-regs.patch
+new file mode 100644
+index 0000000000..20771855e6
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/123-rtlwifi-8192ee-gapm-7100e-regs.patch
+@@ -0,0 +1,66 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: show registers of the GAPM-7100E board
++
++DRAFT. Read-only debugfs file "regs", to check the TX lock, the power indexes
++and the board pins on the running router. It cannot change anything.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.c
++@@ -513,6 +513,47 @@
++ 	.write = tx_arm_write,
++ };
++ 
+++/* Read only: the registers that show the lock, the power and the board pins */
+++static int regs_show(struct seq_file *m, void *v)
+++{
+++	static const u16 regs[] = {
+++		REG_MAC_PHY_CTRL, 0x4c, REG_MCUFWDL, REG_FWHW_TXQ_CTRL,
+++		REG_TXPAUSE & ~3, REG_BCN_CTRL, REG_MACID, REG_MACID + 4,
+++		0x824, 0x910, 0x930, 0x938, 0x940, 0x944, 0xa0c, 0xa24,
+++	};
+++	struct ieee80211_hw *hw = m->private;
+++	struct rtl_priv *rtlpriv = rtl_priv(hw);
+++	int i;
+++
+++	mutex_lock(&rtlpriv->locks.conf_mutex);
+++	/* The chip may be powered down while the radio is off */
+++	if (is_hal_stop(rtl_hal(rtlpriv))) {
+++		seq_puts(m, "radio off\n");
+++	} else {
+++		for (i = 0; i < ARRAY_SIZE(regs); i++)
+++			seq_printf(m, "%03x %08x\n", regs[i],
+++				   rtl_read_dword(rtlpriv, regs[i]));
+++		for (i = 0; i < ARRAY_SIZE(power_regs); i++)
+++			seq_printf(m, "%03x %08x\n", power_regs[i],
+++				   rtl_read_dword(rtlpriv, power_regs[i]));
+++	}
+++	mutex_unlock(&rtlpriv->locks.conf_mutex);
+++	return 0;
+++}
+++
+++static int regs_open(struct inode *inode, struct file *file)
+++{
+++	return single_open(file, regs_show, inode->i_private);
+++}
+++
+++static const struct file_operations regs_fops = {
+++	.owner = THIS_MODULE,
+++	.open = regs_open,
+++	.read = seq_read,
+++	.llseek = seq_lseek,
+++	.release = single_release,
+++};
+++
++ void rtl92ee_board_debugfs(struct ieee80211_hw *hw)
++ {
++ 	if (!board.active)
++@@ -522,4 +563,6 @@
++ 			    &tx_plan_fops);
++ 	debugfs_create_file("tx_arm", 0200, hw->wiphy->debugfsdir, hw,
++ 			    &tx_arm_fops);
+++	debugfs_create_file("regs", 0400, hw->wiphy->debugfsdir, hw,
+++			    &regs_fops);
++ }
+diff --git a/package/kernel/mac80211/patches/rtl/124-rtlwifi-8192ee-gapm-7100e-clock-rxfilter.patch b/package/kernel/mac80211/patches/rtl/124-rtlwifi-8192ee-gapm-7100e-clock-rxfilter.patch
+new file mode 100644
+index 0000000000..379ff5ed60
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/124-rtlwifi-8192ee-gapm-7100e-clock-rxfilter.patch
+@@ -0,0 +1,63 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: clock and RX filter of the GAPM-7100E
++
++DRAFT. Mainline sets the AFE for a 40 MHz crystal (0x28 = 0x83). The vendor
++driver writes 0x28 = 0x05 on this board. With the mainline value the chip
++clock ran at 0.796 of its nominal rate and no frame was decoded.
++The RX filter maps 0 and 1 are zero after power-on and mainline does not set
++them; use the vendor values (management frames, PS-Poll).
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c
++@@ -749,6 +749,13 @@
++ 		rtl_write_byte(rtlpriv, 0x16, bytetmp | BIT(4) | BIT(6));
++ 		rtl_write_byte(rtlpriv, 0x7c, 0x83);
++ 	}
+++	/* Clock source and AFE setting of the vendor driver on this board */
+++	if (rtl92ee_board_active()) {
+++		rtl_write_word(rtlpriv, REG_AFE_CTRL4, 0x002a);
+++		rtl_write_byte(rtlpriv, REG_AFE_CTRL2, 0x05);
+++		goto afe_done;
+++	}
+++
++ 	/* 1. 40Mhz crystal source*/
++ 	bytetmp = rtl_read_byte(rtlpriv, REG_AFE_CTRL2);
++ 	bytetmp &= 0xfb;
++@@ -765,6 +772,7 @@
++ 	bytetmp &= 0xbf;
++ 	rtl_write_byte(rtlpriv, REG_AFE_CTRL2, bytetmp);
++ 
+++afe_done:
++ 	dwordtmp = rtl_read_dword(rtlpriv, REG_AFE_CTRL4);
++ 	dwordtmp &= 0xffdfffff;
++ 	rtl_write_dword(rtlpriv, REG_AFE_CTRL4, dwordtmp);
++@@ -815,6 +823,11 @@
++ 
++ 	/* Set RCR register */
++ 	rtl_write_dword(rtlpriv, REG_RCR, rtlpci->receive_config);
+++	if (rtl92ee_board_active()) {
+++		/* Zero after power-on here: no management frame would pass */
+++		rtl_write_word(rtlpriv, REG_RXFLTMAP0, 0xffff);
+++		rtl_write_word(rtlpriv, REG_RXFLTMAP1, 0x0400);
+++	}
++ 	rtl_write_word(rtlpriv, REG_RXFLTMAP2, 0xffff);
++ 
++ 	/* Set TCR register */
++@@ -1311,9 +1324,11 @@
++ 	rtl_write_byte(rtlpriv, 0x577, 0x03);
++ 
++ 	/*for Crystal 40 Mhz setting */
++-	rtl_write_byte(rtlpriv, REG_AFE_CTRL4, 0x2A);
++-	rtl_write_byte(rtlpriv, REG_AFE_CTRL4 + 1, 0x00);
++-	rtl_write_byte(rtlpriv, REG_AFE_CTRL2, 0x83);
+++	if (!rtl92ee_board_active()) {
+++		rtl_write_byte(rtlpriv, REG_AFE_CTRL4, 0x2A);
+++		rtl_write_byte(rtlpriv, REG_AFE_CTRL4 + 1, 0x00);
+++		rtl_write_byte(rtlpriv, REG_AFE_CTRL2, 0x83);
+++	}
++ 
++ 	/*Forced the antenna b to wifi */
++ 	if (rtlpriv->btcoexist.btc_info.btcoexist == 1) {
+diff --git a/package/kernel/mac80211/patches/rtl/125-rtlwifi-8192ee-level-interrupt.patch b/package/kernel/mac80211/patches/rtl/125-rtlwifi-8192ee-level-interrupt.patch
+new file mode 100644
+index 0000000000..7f98d9bba4
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/125-rtlwifi-8192ee-level-interrupt.patch
+@@ -0,0 +1,46 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: fix endless interrupt at chip start
++
++The interrupt handler returns without touching the chip while irq_enabled is
++false. The driver set irq_enabled only after it had unmasked the interrupts.
++With a level-triggered legacy interrupt that is already pending, the handler
++runs between the two steps, leaves the line asserted and is called again
++forever. Seen on the GAPM-7100E, which has no MSI: the CPU hung right after
++the write to HIMR, as soon as the transmitter was in use.
++
++Set the flag first, and change masks and flag with local interrupts off, so
++that the handler never sees a half-made change.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c
++@@ -1619,20 +1619,26 @@
++ {
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	struct rtl_pci *rtlpci = rtl_pcidev(rtl_pcipriv(hw));
+++	unsigned long flags;
++ 
+++	local_irq_save(flags);
+++	rtlpci->irq_enabled = true;
++ 	rtl_write_dword(rtlpriv, REG_HIMR, rtlpci->irq_mask[0] & 0xFFFFFFFF);
++ 	rtl_write_dword(rtlpriv, REG_HIMRE, rtlpci->irq_mask[1] & 0xFFFFFFFF);
++-	rtlpci->irq_enabled = true;
+++	local_irq_restore(flags);
++ }
++ 
++ void rtl92ee_disable_interrupt(struct ieee80211_hw *hw)
++ {
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	struct rtl_pci *rtlpci = rtl_pcidev(rtl_pcipriv(hw));
+++	unsigned long flags;
++ 
+++	local_irq_save(flags);
++ 	rtl_write_dword(rtlpriv, REG_HIMR, IMR_DISABLED);
++ 	rtl_write_dword(rtlpriv, REG_HIMRE, IMR_DISABLED);
++ 	rtlpci->irq_enabled = false;
+++	local_irq_restore(flags);
++ 	/*synchronize_irq(rtlpci->pdev->irq);*/
++ }
++ 
+diff --git a/package/kernel/mac80211/patches/rtl/126-rtlwifi-8192ee-gapm-7100e-pcie-read-size.patch b/package/kernel/mac80211/patches/rtl/126-rtlwifi-8192ee-gapm-7100e-pcie-read-size.patch
+new file mode 100644
+index 0000000000..fd670d883d
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/126-rtlwifi-8192ee-gapm-7100e-pcie-read-size.patch
+@@ -0,0 +1,41 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: limit PCIe reads on the GAPM-7100E
++
++With a maximum read request size of 512 bytes the chip sends frames of up to
++232 bytes, and stops fetching from all TX rings at the first frame of 282
++bytes: the hardware index no longer follows the driver's index. A phone could
++associate, but never got a DHCP answer. With 256 bytes, frames of 1400 bytes
++and a mixed load of 1200 frames pass, and a phone works.
++
++The cause in the hardware is not known. The RTL8814AE on the other PCIe port
++of this board works with 512 bytes.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.c
++@@ -132,6 +132,7 @@
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	struct rtl_efuse *efuse = rtl_efuse(rtlpriv);
++ 	struct rtl_hal *rtlhal = rtl_hal(rtlpriv);
+++	int ret;
++ 
++ 	memset(&board, 0, sizeof(board));
++ 	if (!of_machine_is_compatible("mercury,gapm-7100e"))
++@@ -163,6 +164,15 @@
++ 	rtlpriv->btcoexist.btc_info.btcoexist = 0;
++ 	eth_random_addr(efuse->dev_addr);
++ 
+++	/*
+++	 * With the default read request size of 512 bytes the TX DMA stops
+++	 * for good, on all queues, at the first frame above about 256 bytes.
+++	 */
+++	ret = pcie_set_readrq(rtl_pcidev(rtl_pcipriv(hw))->pdev, 256);
+++	if (ret)
+++		pr_err("rtl8192ee: cannot set the PCIe read request size: %d\n",
+++		       ret);
+++
++ 	pr_info("rtl8192ee: GAPM-7100E board settings, TX LOCKED\n");
++ 	return true;
++ }
+diff --git a/package/kernel/mac80211/patches/rtl/127-rtlwifi-8192ee-ap-rate-control.patch b/package/kernel/mac80211/patches/rtl/127-rtlwifi-8192ee-ap-rate-control.patch
+new file mode 100644
+index 0000000000..a3411886f8
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/127-rtlwifi-8192ee-ap-rate-control.patch
+@@ -0,0 +1,82 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: fix rate control in AP mode
++
++The firmware picks the TX rate per MAC ID, from the signal strength that the
++driver reports. In AP mode the frames of a station carry the MAC ID aid + 1,
++but the driver reported the signal for the position in its list, and sent the
++value of the station mode, which is not updated per station. It also never
++told the firmware that the MAC ID is connected.
++
++Report the signal of each station with its real MAC ID, and mark the MAC ID
++as connected before its rate mask is set.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/dm.c	2026-12-25 08:44:44.735043816 -0500
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/dm.c	2026-12-25 08:44:44.780272223 -0500
++@@ -368,9 +368,9 @@
++ 	struct rtl_mac *mac = rtl_mac(rtlpriv);
++ 	struct rtl_dm *dm = rtl_dm(rtlpriv);
++ 	struct rtl_sta_info *drv_priv;
+++	struct ieee80211_sta *sta;
++ 	u8 h2c[4] = { 0 };
++ 	long max = 0, min = 0xff;
++-	u8 i = 0;
++ 
++ 	if (mac->opmode == NL80211_IFTYPE_AP ||
++ 	    mac->opmode == NL80211_IFTYPE_ADHOC ||
++@@ -385,10 +385,13 @@
++ 			if (stat->undec_sm_pwdb > max)
++ 				max = stat->undec_sm_pwdb;
++ 
+++			sta = container_of((void *)drv_priv,
+++					   struct ieee80211_sta, drv_priv);
++ 			h2c[3] = 0;
++-			h2c[2] = (u8)(dm->undec_sm_pwdb & 0xFF);
+++			h2c[2] = (u8)(stat->undec_sm_pwdb & 0xFF);
++ 			h2c[1] = 0x20;
++-			h2c[0] = ++i;
+++			/* Same MAC ID as in the TX descriptors */
+++			h2c[0] = sta->aid + 1;
++ 			rtl92ee_fill_h2c_cmd(hw, H2C_92E_RSSI_REPORT, 4, h2c);
++ 		}
++ 		spin_unlock_bh(&rtlpriv->locks.entry_list_lock);
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/fw.c	2026-12-25 08:44:44.735471664 -0500
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/fw.c	2026-12-25 08:44:44.780467026 -0500
++@@ -492,6 +492,14 @@
++ 	rtl92ee_fill_h2c_cmd(hw, H2C_92E_MSRRPT, 3, parm);
++ }
++ 
+++/* AP mode: the rate control of the firmware runs per connected MAC ID */
+++void rtl92ee_set_fw_sta_connect_cmd(struct ieee80211_hw *hw, u8 macid)
+++{
+++	u8 parm[3] = { BIT(0), macid, 0 };
+++
+++	rtl92ee_fill_h2c_cmd(hw, H2C_92E_MSRRPT, 3, parm);
+++}
+++
++ #define BEACON_PG		0 /* ->1 */
++ #define PSPOLL_PG		2
++ #define NULL_PG			3
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/fw.h	2026-12-25 08:44:44.735597045 -0500
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/fw.h	2026-12-25 08:44:44.780638844 -0500
++@@ -151,6 +151,7 @@
++ 			  u32 cmd_len, u8 *cmdbuffer);
++ void rtl92ee_firmware_selfreset(struct ieee80211_hw *hw);
++ void rtl92ee_set_fw_pwrmode_cmd(struct ieee80211_hw *hw, u8 mode);
+++void rtl92ee_set_fw_sta_connect_cmd(struct ieee80211_hw *hw, u8 macid);
++ void rtl92ee_set_fw_media_status_rpt_cmd(struct ieee80211_hw *hw, u8 mstatus);
++ void rtl92ee_set_fw_rsvdpagepkt(struct ieee80211_hw *hw, bool b_dl_finished);
++ void rtl92ee_set_p2p_ps_offload_cmd(struct ieee80211_hw *hw, u8 p2p_ps_state);
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c	2026-12-25 08:44:44.735685199 -0500
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c	2026-12-25 08:44:44.781016348 -0500
++@@ -2415,6 +2415,8 @@
++ 		ratr_index, ratr_bitmap, rate_mask[0], rate_mask[1],
++ 		rate_mask[2], rate_mask[3], rate_mask[4],
++ 		rate_mask[5], rate_mask[6]);
+++	if (mac->opmode == NL80211_IFTYPE_AP)
+++		rtl92ee_set_fw_sta_connect_cmd(hw, macid);
++ 	rtl92ee_fill_h2c_cmd(hw, H2C_92E_RA_MASK, 7, rate_mask);
++ 	_rtl92ee_set_bcn_ctrl_reg(hw, BIT(3), 0);
++ }
+diff --git a/package/kernel/mac80211/patches/rtl/128-rtlwifi-8192ee-ap-gain-control.patch b/package/kernel/mac80211/patches/rtl/128-rtlwifi-8192ee-ap-gain-control.patch
+new file mode 100644
+index 0000000000..88bf0873dd
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/128-rtlwifi-8192ee-ap-gain-control.patch
+@@ -0,0 +1,27 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: fix receive gain control in AP mode
++
++The gain control returns to the lowest gain index, the highest sensitivity,
++when less than five beacons of the own network were received and there are
++few false alarms. An access point never receives such beacons, so it falls
++back to the highest sensitivity again and again, and is kept busy by weak
++networks nearby.
++
++Use this rule only when not in AP mode.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/dm.c	2026-12-25 09:38:15.896181027 -0500
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/dm.c	2026-12-25 09:38:15.916110686 -0500
++@@ -234,7 +234,9 @@
++ 			else if (rtlpriv->falsealm_cnt.cnt_all < DM_DIG_FA_TH0)
++ 				current_igi -= 2;
++ 
++-			if (rtlpriv->dm.dbginfo.num_qry_beacon_pkt < 5 &&
+++			/* An access point receives no beacons of its own network */
+++			if (mac->opmode != NL80211_IFTYPE_AP &&
+++			    rtlpriv->dm.dbginfo.num_qry_beacon_pkt < 5 &&
++ 			    rtlpriv->falsealm_cnt.cnt_all < DM_DIG_FA_TH1)
++ 				current_igi = dm_dig->rx_gain_min;
++ 		}
+diff --git a/package/kernel/mac80211/patches/rtl/129-rtlwifi-8192ee-rx-last-frame.patch b/package/kernel/mac80211/patches/rtl/129-rtlwifi-8192ee-rx-last-frame.patch
+new file mode 100644
+index 0000000000..9836d5e79f
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/129-rtlwifi-8192ee-rx-last-frame.patch
+@@ -0,0 +1,32 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: do not leave the last received frame in the ring
++
++The driver counts the received frames that wait in the ring with
++calc_fifo_space(), which is made for the free slots of a ring and therefore
++returns one less. So the newest frame always stays in the ring until the next
++one arrives. With few frames on the air, every answer of a station is late:
++register 0x3b4 of an RTL8192ER access point never showed an empty ring in
++77000 samples, and frames waited for up to 43 ms.
++
++Before the commit below, the difference of both indexes was used. Go back to
++that.
++
++Fixes: 6d4beca37752 ("rtlwifi: rtl8192ee: Fix problems with calculating free space in FIFO")
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c	2026-12-25 10:33:01.947385941 -0500
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c	2026-12-25 10:33:01.972188828 -0500
++@@ -482,8 +482,9 @@
++ 	if (!start_rx)
++ 		return 0;
++ 
++-	remind_cnt = calc_fifo_space(read_point, write_point,
++-				     RTL_PCI_MAX_RX_COUNT);
+++	/* Frames to fetch, not free slots: all up to read_point are complete */
+++	remind_cnt = (read_point + RTL_PCI_MAX_RX_COUNT - write_point) %
+++		     RTL_PCI_MAX_RX_COUNT;
++ 
++ 	if (remind_cnt == 0)
++ 		return 0;
+diff --git a/package/kernel/mac80211/patches/rtl/130-rtlwifi-check-rx-descriptor-first.patch b/package/kernel/mac80211/patches/rtl/130-rtlwifi-check-rx-descriptor-first.patch
+new file mode 100644
+index 0000000000..8ae6810b1d
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/130-rtlwifi-check-rx-descriptor-first.patch
+@@ -0,0 +1,37 @@
++Subject: [PATCH] wifi: rtlwifi: check the RX descriptor before reading the frame
++
++rx_check_dma_ok() waits until the device has written the buffer descriptor,
++but it is called after the buffer was unmapped and its header was read. Call
++it first.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/pci.c	2026-12-25 10:33:01.945378653 -0500
+++++ b/drivers/net/wireless/realtek/rtlwifi/pci.c	2026-12-25 10:33:01.972871549 -0500
++@@ -696,6 +696,12 @@
++ 				return;
++ 		}
++ 
+++		/* Must come before the buffer is unmapped and read */
+++		if (rtlpriv->use_new_trx_flow)
+++			rtlpriv->cfg->ops->rx_check_dma_ok(hw,
+++							   (u8 *)buffer_desc,
+++							   hw_queue);
+++
++ 		/* Reaching this point means: data is filled already
++ 		 * AAAAAAttention !!!
++ 		 * We can NOT access 'skb' before 'pci_unmap_single'
++@@ -711,11 +717,6 @@
++ 		rtlpriv->cfg->ops->query_rx_desc(hw, &stats,
++ 						 &rx_status, (u8 *)pdesc, skb);
++ 
++-		if (rtlpriv->use_new_trx_flow)
++-			rtlpriv->cfg->ops->rx_check_dma_ok(hw,
++-							   (u8 *)buffer_desc,
++-							   hw_queue);
++-
++ 		len = rtlpriv->cfg->ops->get_desc(hw, (u8 *)pdesc, false,
++ 						  HW_DESC_RXPKT_LEN);
++ 
+diff --git a/package/kernel/mac80211/patches/rtl/131-rtlwifi-8192ee-rx-descriptor-wait.patch b/package/kernel/mac80211/patches/rtl/131-rtlwifi-8192ee-rx-descriptor-wait.patch
+new file mode 100644
+index 0000000000..381e34dd42
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/131-rtlwifi-8192ee-rx-descriptor-wait.patch
+@@ -0,0 +1,72 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: wait longer for the RX descriptor
++
++rx_check_dma_ok() looks up to 21 times without a pause for a finished buffer
++descriptor and then goes on in any case. On an RTL8192ER in a Realtek
++RTL8198C router, 6 of 104393 descriptors were not finished by then and their
++frames were read too early. Pause for a microsecond between two looks, and
++look up to 500 times.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++diff --git a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c
++index 658591bad..8b92c8284 100644
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c
++@@ -429,30 +429,23 @@ bool rtl92ee_rx_query_desc(struct ieee80211_hw *hw,
++ void rtl92ee_rx_check_dma_ok(struct ieee80211_hw *hw, u8 *header_desc8,
++ 			     u8 queue_index)
++ {
++-	u8 first_seg = 0;
++-	u8 last_seg = 0;
++-	u16 total_len = 0;
++-	u16 read_cnt = 0;
++ 	__le32 *header_desc = (__le32 *)header_desc8;
+++	__le32 desc;
++ 
++-	if (header_desc == NULL)
+++	if (!header_desc)
++ 		return;
++ 
++-	total_len = (u16)get_rx_buffer_desc_total_length(header_desc);
++-
++-	first_seg = (u8)get_rx_buffer_desc_fs(header_desc);
++-
++-	last_seg = (u8)get_rx_buffer_desc_ls(header_desc);
++-
++-	while (total_len == 0 && first_seg == 0 && last_seg == 0) {
++-		read_cnt++;
++-		total_len = (u16)get_rx_buffer_desc_total_length(header_desc);
++-		first_seg = (u8)get_rx_buffer_desc_fs(header_desc);
++-		last_seg = (u8)get_rx_buffer_desc_ls(header_desc);
++-
++-		if (read_cnt > 20)
++-			break;
++-	}
+++	/* LS, FS and the total length stay zero until the device is done. The
+++	 * index register can be ahead of the descriptor in memory.
+++	 */
+++	if (read_poll_timeout_atomic(READ_ONCE, desc,
+++				     desc & cpu_to_le32(GENMASK(30, 15)),
+++				     1, 500, false, *header_desc))
+++		rtl_dbg(rtl_priv(hw), COMP_RXDESC, DBG_DMESG,
+++			"RX buffer descriptor is not completed\n");
+++
+++	/* Read the frame only after its descriptor */
+++	dma_rmb();
++ }
++ 
++ u16 rtl92ee_rx_desc_buff_remained_cnt(struct ieee80211_hw *hw, u8 queue_index)
++diff --git a/drivers/net/wireless/realtek/rtlwifi/wifi.h b/drivers/net/wireless/realtek/rtlwifi/wifi.h
++index 23697704f..e1c426975 100644
++--- a/drivers/net/wireless/realtek/rtlwifi/wifi.h
+++++ b/drivers/net/wireless/realtek/rtlwifi/wifi.h
++@@ -13,6 +13,7 @@
++ #include <linux/usb.h>
++ #include <net/mac80211.h>
++ #include <linux/completion.h>
+++#include <linux/iopoll.h>
++ #include <linux/bitfield.h>
++ #include "debug.h"
++ 
+diff --git a/package/kernel/mac80211/realtek.mk b/package/kernel/mac80211/realtek.mk
+index 964f16dc2d..338ad1a1f2 100644
+--- a/package/kernel/mac80211/realtek.mk
++++ b/package/kernel/mac80211/realtek.mk
+@@ -1,6 +1,6 @@
+ PKG_DRIVERS += \
+ 	rtlwifi rtlwifi-pci rtlwifi-btcoexist rtlwifi-usb rtl8192c-common rtl8192d-common \
+-	rtl8192ce rtl8192se rtl8192de rtl8192cu rtl8192du rtl8723-common rtl8723be \
++	rtl8192ce rtl8192ee rtl8192se rtl8192de rtl8192cu rtl8192du rtl8723-common rtl8723be \
+ 	rtl8723bs rtl8821ae rtl8xxxu rtw88 rtw88-pci rtw88-usb rtw88-sdio rtw88-8821c \
+ 	rtw88-8822b rtw88-8822c rtw88-8723x rtw88-8723d rtw88-8821ce rtw88-8821cu \
+ 	rtw88-8822be rtw88-8822bu rtw88-8822ce rtw88-8822cs rtw88-8822cu rtw88-8723de \
+@@ -18,6 +18,7 @@ config-$(call config_package,rtlwifi-usb) += RTLWIFI_USB
+ config-$(call config_package,rtl8192c-common) += RTL8192C_COMMON
+ config-$(call config_package,rtl8192ce) += RTL8192CE
+ config-$(call config_package,rtl8192se) += RTL8192SE
++config-$(call config_package,rtl8192ee) += RTL8192EE
+ config-$(call config_package,rtl8192d-common) += RTL8192D_COMMON
+ config-$(call config_package,rtl8192de) += RTL8192DE
+ config-$(call config_package,rtl8192du) += RTL8192DU
+@@ -147,6 +148,14 @@ define KernelPackage/rtl8192ce
+   AUTOLOAD:=$(call AutoProbe,rtl8192ce)
+ endef
+ 
++define KernelPackage/rtl8192ee
++  $(call KernelPackage/mac80211/Default)
++  TITLE:=Realtek RTL8192EE support
++  DEPENDS+= +kmod-rtlwifi-btcoexist +kmod-rtlwifi-pci +rtl8192ee-firmware
++  FILES:=$(PKG_BUILD_DIR)/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/rtl8192ee.ko
++  AUTOLOAD:=$(call AutoProbe,rtl8192ee)
++endef
++
+ define KernelPackage/rtl8192se
+   $(call KernelPackage/mac80211/Default)
+   TITLE:=Realtek RTL8192SE/RTL8191SE support

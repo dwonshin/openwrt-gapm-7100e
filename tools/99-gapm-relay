@@ -1,0 +1,18 @@
+#!/bin/sh
+# Keep the relay bridge on the address the home router really gave us.
+# relayd answers for network.stabridge.ipaddr; a different value there makes
+# the router unreachable from the home network.
+# Written by Claude for the GAPM-7100E (Claude, for Dongwon Shin).
+[ "$ACTION" = "ifup" ] && [ "$INTERFACE" = "wwan" ] || exit 0
+[ "$(uci -q get network.stabridge.proto)" = "relay" ] || exit 0
+
+. /lib/functions/network.sh
+network_flush_cache
+network_get_ipaddr addr wwan
+[ -n "$addr" ] || exit 0
+[ "$addr" = "$(uci -q get network.stabridge.ipaddr)" ] && exit 0
+
+logger -t gapm-relay "home address is $addr now, moving the bridge to it"
+uci set network.stabridge.ipaddr="$addr"
+uci commit network
+/etc/init.d/relayd restart

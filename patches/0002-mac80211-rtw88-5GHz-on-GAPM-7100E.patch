@@ -1,0 +1,1506 @@
+diff --git a/package/firmware/linux-firmware/realtek.mk b/package/firmware/linux-firmware/realtek.mk
+index c73909cda4..b7894a80ea 100644
+--- a/package/firmware/linux-firmware/realtek.mk
++++ b/package/firmware/linux-firmware/realtek.mk
+@@ -71,6 +71,14 @@ define Package/rtl8192du-firmware/install
+ endef
+ $(eval $(call BuildPackage,rtl8192du-firmware))
+ 
++# WHENCE has rtl8192eefw.bin as a link to rtl8192eu_nic.bin
++Package/rtl8192ee-firmware = $(call Package/firmware-default,RealTek RTL8192EE firmware,,LICENCE.rtlwifi_firmware.txt)
++define Package/rtl8192ee-firmware/install
++	$(INSTALL_DIR) $(1)/lib/firmware/rtlwifi
++	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rtlwifi/rtl8192eu_nic.bin $(1)/lib/firmware/rtlwifi/rtl8192eefw.bin
++endef
++$(eval $(call BuildPackage,rtl8192ee-firmware))
++
+ Package/rtl8192eu-firmware = $(call Package/firmware-default,RealTek RTL8192EU firmware,,LICENCE.rtlwifi_firmware.txt)
+ define Package/rtl8192eu-firmware/install
+ 	$(INSTALL_DIR) $(1)/lib/firmware/rtlwifi
+diff --git a/package/kernel/mac80211/patches/rtl/106-rtw88-8814a-board-overrides-rfe4.patch b/package/kernel/mac80211/patches/rtl/106-rtw88-8814a-board-overrides-rfe4.patch
+new file mode 100644
+index 0000000000..4bda02d876
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/106-rtw88-8814a-board-overrides-rfe4.patch
+@@ -0,0 +1,222 @@
++Subject: [PATCH] wifi: rtw88: 8814a: RFE type 4 and board overrides
++
++DRAFT for the Mercury GAPM-7100E. Its RTL8814AR has an empty efuse, uses
++RFE type 4 and has two antennas, on paths B and C.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++Reviewed with: Codex / ChatGPT (OpenAI)
++
++---
++--- a/drivers/net/wireless/realtek/rtw88/rtw8814a.c
+++++ b/drivers/net/wireless/realtek/rtw88/rtw8814a.c
++@@ -100,6 +100,9 @@
++ 	if (hal->rf_type == RF_3T3R) {
++ 		hal->antenna_rx = BB_PATH_ABC;
++ 		hal->antenna_tx = BB_PATH_ABC;
+++	} else if (map->trx_antenna_option == 0x66) {
+++		hal->antenna_rx = BB_PATH_BC;
+++		hal->antenna_tx = BB_PATH_BC;
++ 	} else {
++ 		hal->antenna_rx = BB_PATH_AB;
++ 		hal->antenna_tx = BB_PATH_AB;
++@@ -146,7 +149,8 @@
++ 			return;
++ 	}
++ 
++-	if (rfe_option >= rtwdev->chip->rfe_defs_size) {
+++	if (rfe_option >= rtwdev->chip->rfe_defs_size ||
+++	    !rtwdev->chip->rfe_defs[rfe_option].phy_pg_tbl) {
++ 		rtw_warn(rtwdev, "ignoring unsupported RFE option %u\n",
++ 			 rfe_option);
++ 		return;
++@@ -154,7 +158,33 @@
++ 
++ 	rtwdev->efuse.rfe_option = rfe_option;
++ }
+++
+++/*
+++ * Boards with an unprogrammed module efuse: take the crystal trim and the
+++ * antenna wiring from the root node of the board device tree.
+++ */
+++static void rtw8814a_apply_board_override(struct rtw_dev *rtwdev,
+++					  struct rtw8814a_efuse *map)
+++{
+++	u32 val;
+++
+++	if (!of_root)
+++		return;
+++
+++	if (!of_property_read_u32(of_root, "realtek,wifi-5g-xtal-cap", &val) &&
+++	    val <= 0x3f)
+++		rtwdev->efuse.crystal_cap = val;
+++
+++	/* 0x66: two chains, paths B and C */
+++	if (of_property_read_bool(of_root, "realtek,wifi-5g-2t2r"))
+++		map->trx_antenna_option = 0x66;
+++}
++ #else
+++static void rtw8814a_apply_board_override(struct rtw_dev *rtwdev,
+++					  struct rtw8814a_efuse *map)
+++{
+++}
+++
++ static void rtw8814a_apply_rfe_override(struct rtw_dev *rtwdev)
++ {
++ }
++@@ -190,6 +220,8 @@
++ 	rtw8814a_read_rfe_type(rtwdev);
++ 	rtw8814a_read_amplifier_type(rtwdev);
++ 
+++	rtw8814a_apply_board_override(rtwdev, map);
+++
++ 	/* Override rtw_chip_parameter_setup() */
++ 	rtw8814a_read_rf_type(rtwdev, map);
++ 
++@@ -218,7 +250,7 @@
++ {
++ 	u8 rfe_option = rtwdev->efuse.rfe_option;
++ 
++-	if (rfe_option == 2 || rfe_option == 1) {
+++	if (rfe_option == 4 || rfe_option == 2 || rfe_option == 1) {
++ 		rtw_write32_mask(rtwdev, 0x1994, 0xf, 0xf);
++ 		rtw_write8_set(rtwdev, REG_GPIO_MUXCFG + 2, 0xf0);
++ 	} else if (rfe_option == 0) {
++@@ -303,6 +335,47 @@
++ 	rtw_write32_mask(rtwdev, REG_CCK_RX, 0x0f000000, 0x5);
++ }
++ 
+++/* Values the vendor driver writes when its MIMO mode is 2T2R */
+++static void rtw8814a_config_path_bc(struct rtw_dev *rtwdev)
+++{
+++	/* TX: enable paths B and C for one and two streams */
+++	rtw_write32_mask(rtwdev, 0x93c, 0xfff00000, 0x106);
+++	rtw_write32_mask(rtwdev, 0x940, 0x0000fff0, 0x106);
+++	/* RX: one nibble each for CCA and OFDM */
+++	rtw_write32_mask(rtwdev, REG_RXPSEL, 0xff, 0x66);
+++	rtw_write32_mask(rtwdev, REG_CCASEL, 0x0fff0000, 0x5a9);
+++	rtw_write32_mask(rtwdev, REG_PDMFTH, 0xff, 0x0a);
+++}
+++
+++/* Secondary channel CCA for two receive paths, from the vendor driver */
+++static void rtw8814a_set_sec_cca_2r(struct rtw_dev *rtwdev, u8 bw)
+++{
+++	u32 th = 0x76, en = 1, sel, lvl, r840 = 7, r844 = 0xd;
+++
+++	if (bw == RTW_CHANNEL_WIDTH_80) {
+++		sel = 0x78;
+++		lvl = 0x444;
+++		r840 = 6;
+++	} else if (bw == RTW_CHANNEL_WIDTH_40) {
+++		th = 0x43;
+++		sel = 0x98;
+++		lvl = 0x666;
+++	} else {
+++		en = 0;
+++		sel = 0x43;
+++		lvl = 0x7aa;
+++		r844 = 0xb;
+++	}
+++
+++	rtw_write32_mask(rtwdev, REG_PDMFTH, 0x007c0000, 8);
+++	rtw_write32_mask(rtwdev, REG_CCA2ND, 0x0000ff00, th);
+++	rtw_write32_mask(rtwdev, REG_CCA2ND, BIT(0), en);
+++	rtw_write32_mask(rtwdev, REG_CCASEL, 0x00ff0000, sel);
+++	rtw_write32_mask(rtwdev, REG_CCA2ND, 0x0fff0000, lvl);
+++	rtw_write32_mask(rtwdev, 0x840, 0x0000f000, r840);
+++	rtw_write32_mask(rtwdev, 0x844, 0x0f000000, r844);
+++}
+++
++ static void rtw8814a_config_cck_rx_antenna_init(struct rtw_dev *rtwdev)
++ {
++ 	/* CCK 2R CCA parameters */
++@@ -360,6 +433,8 @@
++ 	rtw_write_rf(rtwdev, RF_PATH_D, RF_RCK1_V1, RFREG_MASK, val32);
++ 
++ 	rtw_write32_set(rtwdev, REG_RXPSEL, BIT_RX_PSEL_RST);
+++	if (rtwdev->hal.antenna_tx == BB_PATH_BC)
+++		rtw8814a_config_path_bc(rtwdev);
++ 
++ 	rtw_write8(rtwdev, REG_HWSEQ_CTRL, 0xFF);
++ 
++@@ -503,6 +578,7 @@
++ static void rtw8814a_set_rfe_reg_24g(struct rtw_dev *rtwdev)
++ {
++ 	switch (rtwdev->efuse.rfe_option) {
+++	case 4:	/* same pins as type 2 in the vendor driver */
++ 	case 2:
++ 		rtw_write32(rtwdev, REG_RFE_PINMUX_A, 0x72707270);
++ 		rtw_write32(rtwdev, REG_RFE_PINMUX_B, 0x72707270);
++@@ -540,6 +616,7 @@
++ static void rtw8814a_set_rfe_reg_5g(struct rtw_dev *rtwdev)
++ {
++ 	switch (rtwdev->efuse.rfe_option) {
+++	case 4:	/* same pins as type 2 in the vendor driver */
++ 	case 2:
++ 		rtw_write32(rtwdev, REG_RFE_PINMUX_A, 0x37173717);
++ 		rtw_write32(rtwdev, REG_RFE_PINMUX_B, 0x37173717);
++@@ -1184,6 +1261,10 @@
++ 	rtw8814a_24g_cck_tx_dfir(rtwdev, channel);
++ 
++ 	rtw8814a_set_bw_mode(rtwdev, new_band, channel, bw, primary_chan_idx);
+++
+++	/* Channel 140 has its own CCA values, see spur_calibration_ch140 */
+++	if (rtwdev->hal.antenna_rx == BB_PATH_BC && channel != 140)
+++		rtw8814a_set_sec_cca_2r(rtwdev, bw);
++ }
++ 
++ static s8 rtw8814a_cck_rx_pwr(u8 lna_idx, u8 vga_idx)
++@@ -1286,6 +1367,9 @@
++ 		middle2 = min(max(gain[RF_PATH_A], gain[RF_PATH_B]),
++ 			      max(gain[RF_PATH_C], gain[RF_PATH_D]));
++ 		rx_pwr_db = min(middle1, middle2);
+++		/* Paths A and D are off, their gain says nothing */
+++		if (rtwdev->hal.antenna_rx == BB_PATH_BC)
+++			rx_pwr_db = max(gain[RF_PATH_B], gain[RF_PATH_C]);
++ 		rx_pwr_db -= 110;
++ 		pkt_stat->signal_power = rx_pwr_db;
++ 
++@@ -1311,6 +1395,23 @@
++ 	}
++ }
++ 
+++/*
+++ * Two-antenna boards have no efuse power data. Until the factory table has
+++ * been loaded for this channel, and always on the unused paths and on
+++ * 2.4 GHz, stay at the lowest index instead of using the efuse garbage.
+++ */
+++static bool rtw8814a_tx_power_blocked(struct rtw_dev *rtwdev, u8 path)
+++{
+++	struct rtw_txpwr_override *ov = &rtwdev->txpwr_ov;
+++	u8 ch = rtwdev->hal.current_channel;
+++
+++	if (rtwdev->hal.antenna_tx != BB_PATH_BC)
+++		return false;
+++
+++	return !(BIT(path) & BB_PATH_BC) || !ov->valid || ch <= 14 ||
+++	       ch > RTW_TXPWR_OV_5G_CH || !ov->ht_5g[ch - 1];
+++}
+++
++ static void
++ rtw8814a_set_tx_power_index_by_rate(struct rtw_dev *rtwdev, u8 path, u8 rs)
++ {
++@@ -1325,6 +1426,8 @@
++ 		pwr_index = hal->tx_pwr_tbl[path][rate] + 2;
++ 		if (pwr_index > rtwdev->chip->max_power_index)
++ 			pwr_index = rtwdev->chip->max_power_index;
+++		if (rtw8814a_tx_power_blocked(rtwdev, path))
+++			pwr_index = 0;
++ 
++ 		txagc_table_wd = 0x00801000;
++ 		txagc_table_wd |= (pwr_index << 24) | (path << 8) | rate;
++@@ -2197,6 +2300,10 @@
++ 	[2] = { .phy_pg_tbl	= &rtw8814a_bb_pg_type2_tbl,
++ 		.txpwr_lmt_tbl	= &rtw8814a_txpwr_lmt_type2_tbl,
++ 		.pwr_track_tbl	= &rtw8814a_rtw_pwrtrk_type2_tbl },
+++	/* Type 4 has its own vendor power tables; use type 2 until ported */
+++	[4] = { .phy_pg_tbl	= &rtw8814a_bb_pg_type2_tbl,
+++		.txpwr_lmt_tbl	= &rtw8814a_txpwr_lmt_type2_tbl,
+++		.pwr_track_tbl	= &rtw8814a_rtw_pwrtrk_type2_tbl },
++ };
++ 
++ /* rssi in percentage % (dbm = % - 100) */
+diff --git a/package/kernel/mac80211/patches/rtl/108-rtw88-8814a-rx-only-diagnostic.patch b/package/kernel/mac80211/patches/rtl/108-rtw88-8814a-rx-only-diagnostic.patch
+new file mode 100644
+index 0000000000..77158cb48d
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/108-rtw88-8814a-rx-only-diagnostic.patch
+@@ -0,0 +1,246 @@
++Subject: [PATCH] wifi: rtw88: 8814a: receive-only diagnostic lock and fixes
++
++DRAFT for the Mercury GAPM-7100E RAM test. The RTL8814A never transmits in
++this build, with or without a device tree property: no AP, passive scans
++only, frames dropped, queues held, no IQK and lowest power index. debugfs
++files that can write registers or send firmware commands are not created.
++
++Also use the two-path CCA values on channel 140 with RFE type 4, and take
++the RSSI from paths B and C only.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++Reviewed with: Codex / ChatGPT (OpenAI)
++
++---
++--- a/drivers/net/wireless/realtek/rtw88/debug.c
+++++ b/drivers/net/wireless/realtek/rtw88/debug.c
++@@ -1359,24 +1359,29 @@
++ static
++ void rtw_debugfs_add_basic(struct rtw_dev *rtwdev, struct dentry *debugfs_topdir)
++ {
++-	rtw_debugfs_add_w(write_reg);
++ 	rtw_debugfs_add_rw(read_reg);
++-	rtw_debugfs_add_w(rf_write);
++ 	rtw_debugfs_add_rw(rf_read);
++-	rtw_debugfs_add_rw(fix_rate);
++ 	rtw_debugfs_add_rw(dump_cam);
++ 	rtw_debugfs_add_rw(rsvd_page);
++ 	rtw_debugfs_add_r(phy_info);
++ 	rtw_debugfs_add_r(coex_info);
++ 	rtw_debugfs_add_rw(coex_enable);
++-	rtw_debugfs_add_w(h2c);
++ 	rtw_debugfs_add_r(rf_dump);
++ 	rtw_debugfs_add_r(tx_pwr_tbl);
++-	rtw_debugfs_add_rw(tx_pwr_override);
++ 	rtw_debugfs_add_rw(edcca_enable);
++-	rtw_debugfs_add_rw(fw_crash);
++ 	rtw_debugfs_add_rw(force_lowest_basic_rate);
++ 	rtw_debugfs_add_rw(dm_cap);
+++
+++	/* These can defeat the TX lock */
+++	if (rtwdev->tx_locked)
+++		return;
+++
+++	rtw_debugfs_add_w(write_reg);
+++	rtw_debugfs_add_w(rf_write);
+++	rtw_debugfs_add_rw(fix_rate);
+++	rtw_debugfs_add_w(h2c);
+++	rtw_debugfs_add_rw(tx_pwr_override);
+++	rtw_debugfs_add_rw(fw_crash);
++ }
++ 
++ static
++--- a/drivers/net/wireless/realtek/rtw88/mac80211.c
+++++ b/drivers/net/wireless/realtek/rtw88/mac80211.c
++@@ -466,6 +466,9 @@
++ 	struct rtw_dev *rtwdev = hw->priv;
++ 	const struct rtw_chip_info *chip = rtwdev->chip;
++ 
+++	if (rtwdev->tx_locked)
+++		return -EPERM;
+++
++ 	mutex_lock(&rtwdev->mutex);
++ 	rtw_write32_set(rtwdev, REG_TCR, BIT_TCR_UPDATE_HGQMD);
++ 	rtwdev->ap_active = true;
++@@ -885,7 +888,9 @@
++ 	struct rtw_dev *rtwdev = hw->priv;
++ 	int ret;
++ 
++-	if (!rtw_fw_feature_check(&rtwdev->fw, FW_FEATURE_SCAN_OFFLOAD))
+++	/* TX lock: mac80211 honours NO_IR, the firmware scan is not trusted */
+++	if (rtwdev->tx_locked ||
+++	    !rtw_fw_feature_check(&rtwdev->fw, FW_FEATURE_SCAN_OFFLOAD))
++ 		return 1;
++ 
++ 	if (test_bit(RTW_FLAG_SCANNING, rtwdev->flags))
++--- a/drivers/net/wireless/realtek/rtw88/main.c
+++++ b/drivers/net/wireless/realtek/rtw88/main.c
++@@ -1528,6 +1528,10 @@
++ 	/* rcr reset after powered on */
++ 	rtw_write32(rtwdev, REG_RCR, rtwdev->hal.rcr);
++ 
+++	/* Hold the data, management and high queues */
+++	if (rtwdev->tx_locked)
+++		rtw_write8_set(rtwdev, REG_TXPAUSE, 0x3f);
+++
++ 	ieee80211_queue_delayed_work(rtwdev->hw, &rtwdev->watch_dog_work,
++ 				     RTW_WATCH_DOG_DELAY_TIME);
++ 
++@@ -1688,6 +1692,27 @@
++ 	return dup;
++ }
++ 
+++/*
+++ * Diagnostic build: advertise a receive-only device. NO_IR makes every scan
+++ * passive; beacon hints would clear it again.
+++ */
+++static void rtw_apply_tx_lock(struct ieee80211_hw *hw)
+++{
+++	struct ieee80211_supported_band *sband;
+++	int band, i;
+++
+++	for (band = 0; band < NUM_NL80211_BANDS; band++) {
+++		sband = hw->wiphy->bands[band];
+++		if (!sband)
+++			continue;
+++		for (i = 0; i < sband->n_channels; i++)
+++			sband->channels[i].flags |= IEEE80211_CHAN_NO_IR;
+++	}
+++
+++	hw->wiphy->regulatory_flags |= REGULATORY_DISABLE_BEACON_HINTS;
+++	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+++}
+++
++ static void rtw_set_supported_band(struct ieee80211_hw *hw,
++ 				   const struct rtw_chip_info *chip)
++ {
++@@ -2095,6 +2120,9 @@
++ {
++ 	int ret;
++ 
+++	/* No property or parameter lifts this: it takes another build */
+++	rtwdev->tx_locked = rtwdev->chip->id == RTW_CHIP_TYPE_8814A;
+++
++ 	ret = rtw_chip_parameter_setup(rtwdev);
++ 	if (ret) {
++ 		rtw_err(rtwdev, "failed to setup chip parameters\n");
++@@ -2113,6 +2141,15 @@
++ 		goto err_out;
++ 	}
++ 
+++	if (rtwdev->tx_locked)
+++		rtw_info(rtwdev,
+++			 "TX LOCKED (diagnostic build): rfe=%u nss=%u tx=%#x rx=%#x xtal=%#x swing5g=%#x thermal=%#x\n",
+++			 rtwdev->efuse.rfe_option, rtwdev->efuse.hw_cap.nss,
+++			 rtwdev->hal.antenna_tx, rtwdev->hal.antenna_rx,
+++			 rtwdev->efuse.crystal_cap,
+++			 rtwdev->efuse.tx_bb_swing_setting_5g,
+++			 rtwdev->efuse.thermal_meter[RF_PATH_A]);
+++
++ 	return 0;
++ 
++ err_out:
++@@ -2310,6 +2347,8 @@
++ 	hw->wiphy->max_sched_scan_ssids = rtwdev->chip->max_sched_scan_ssids;
++ #endif
++ 	rtw_set_supported_band(hw, rtwdev->chip);
+++	if (rtwdev->tx_locked)
+++		rtw_apply_tx_lock(hw);
++ 	SET_IEEE80211_PERM_ADDR(hw, rtwdev->efuse.addr);
++ 
++ 	hw->wiphy->sar_capa = &rtw_sar_capa;
++--- a/drivers/net/wireless/realtek/rtw88/main.h
+++++ b/drivers/net/wireless/realtek/rtw88/main.h
++@@ -2150,6 +2150,7 @@
++ 	bool need_rfk;
++ 	struct completion fw_scan_density;
++ 	bool ap_active;
+++	bool tx_locked;	/* diagnostic build: never transmit */
++ 
++ 	bool led_registered;
++ 	char led_name[32];
++--- a/drivers/net/wireless/realtek/rtw88/pci.c
+++++ b/drivers/net/wireless/realtek/rtw88/pci.c
++@@ -953,6 +953,10 @@
++ 	struct rtw_pci_tx_ring *ring;
++ 	int ret;
++ 
+++	/* Backstop, tx.c drops frames first */
+++	if (rtwdev->tx_locked)
+++		return -EPERM;
+++
++ 	ret = rtw_pci_tx_write_data(rtwdev, pkt_info, skb, queue);
++ 	if (ret)
++ 		return ret;
++--- a/drivers/net/wireless/realtek/rtw88/rtw8814a.c
+++++ b/drivers/net/wireless/realtek/rtw88/rtw8814a.c
++@@ -1262,8 +1262,8 @@
++ 
++ 	rtw8814a_set_bw_mode(rtwdev, new_band, channel, bw, primary_chan_idx);
++ 
++-	/* Channel 140 has its own CCA values, see spur_calibration_ch140 */
++-	if (rtwdev->hal.antenna_rx == BB_PATH_BC && channel != 140)
+++	/* The channel 140 special case only runs for RFE type 0 */
+++	if (rtwdev->hal.antenna_rx == BB_PATH_BC)
++ 		rtw8814a_set_sec_cca_2r(rtwdev, bw);
++ }
++ 
++@@ -1354,6 +1354,9 @@
++ 
++ 		rssi = rtw_phy_rf_power_2_rssi(pkt_stat->rx_power,
++ 					       RTW_RF_PATH_MAX);
+++		if (rtwdev->hal.antenna_rx == BB_PATH_BC)
+++			rssi = rtw_phy_rf_power_2_rssi(&pkt_stat->rx_power[RF_PATH_B],
+++						       2);
++ 		pkt_stat->rssi = rssi;
++ 
++ 		/* When power saving is enabled the hardware sometimes
++@@ -1405,6 +1408,9 @@
++ 	struct rtw_txpwr_override *ov = &rtwdev->txpwr_ov;
++ 	u8 ch = rtwdev->hal.current_channel;
++ 
+++	if (rtwdev->tx_locked)
+++		return true;
+++
++ 	if (rtwdev->hal.antenna_tx != BB_PATH_BC)
++ 		return false;
++ 
++@@ -1923,6 +1929,10 @@
++ 	u32 mac_backup[MAC_REG_NUM_8814];
++ 	u32 bb_backup[BB_REG_NUM_8814];
++ 
+++	/* IQK drives the transmitters of all four paths */
+++	if (rtwdev->tx_locked)
+++		return;
+++
++ 	rtw8814a_iqk_backup_mac_bb(rtwdev, mac_backup, bb_backup,
++ 				   backup_mac_reg, backup_bb_reg);
++ 	rtw8814a_iqk_afe_setting(rtwdev, true);
++--- a/drivers/net/wireless/realtek/rtw88/tx.c
+++++ b/drivers/net/wireless/realtek/rtw88/tx.c
++@@ -559,6 +559,11 @@
++ 	struct rtw_tx_pkt_info pkt_info = {0};
++ 	int ret;
++ 
+++	if (rtwdev->tx_locked) {
+++		dev_warn_ratelimited(rtwdev->dev, "TX lock: frame dropped\n");
+++		goto out;
+++	}
+++
++ 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, control->sta, skb);
++ 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
++ 	if (ret) {
++@@ -614,6 +619,12 @@
++ 	struct rtw_tx_pkt_info pkt_info = {0};
++ 	int ret;
++ 
+++	if (rtwdev->tx_locked) {
+++		dev_warn_ratelimited(rtwdev->dev, "TX lock: frame dropped\n");
+++		ieee80211_free_txskb(rtwdev->hw, skb);
+++		return 0;
+++	}
+++
++ 	rtw_txq_check_agg(rtwdev, rtwtxq, skb);
++ 
++ 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, txq->sta, skb);
+diff --git a/package/kernel/mac80211/patches/rtl/109-rtw88-8814a-txplan-locked.patch b/package/kernel/mac80211/patches/rtl/109-rtw88-8814a-txplan-locked.patch
+new file mode 100644
+index 0000000000..33e83d82c4
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/109-rtw88-8814a-txplan-locked.patch
+@@ -0,0 +1,532 @@
++Subject: [PATCH] wifi: rtw88: 8814a: TX power plan for the GAPM-7100E, still locked
++
++DRAFT for the Mercury GAPM-7100E RAM test. This build cannot transmit: the
++TX lock has no unlock path. It prepares the values a later build would use.
++
++- TX swing 0x16a, as in the stock driver
++- one power index per path from the factory table, replacing the
++  tx_pwr_override file; nothing loaded or anything odd means refused
++- all rates are rewritten on scans too
++- no thermal tracking on this board
++- the lock also covers beacons and reserved page templates
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++Reviewed with: Codex / ChatGPT (OpenAI)
++
++---
++--- a/drivers/net/wireless/realtek/rtw88/debug.c
+++++ b/drivers/net/wireless/realtek/rtw88/debug.c
++@@ -82,7 +82,7 @@
++ 	struct rtw_debugfs_priv bb_41;
++ 	struct rtw_debugfs_priv rf_dump;
++ 	struct rtw_debugfs_priv tx_pwr_tbl;
++-	struct rtw_debugfs_priv tx_pwr_override;
+++	struct rtw_debugfs_priv tx_plan;
++ 	struct rtw_debugfs_priv write_reg;
++ 	struct rtw_debugfs_priv h2c;
++ 	struct rtw_debugfs_priv rf_write;
++@@ -1152,97 +1152,59 @@
++ 	return 0;
++ }
++ 
++-static int rtw_debugfs_hexval(char c)
++-{
++-	if (c >= '0' && c <= '9')
++-		return c - '0';
++-	if (c >= 'a' && c <= 'f')
++-		return c - 'a' + 10;
++-	if (c >= 'A' && c <= 'F')
++-		return c - 'A' + 10;
++-
++-	return -EINVAL;
++-}
++-
++-static int rtw_debugfs_hex2buf(const char *hex, u8 *buf, int len)
++-{
++-	int i, hi, lo;
++-
++-	if (strlen(hex) != len * 2)
++-		return -EINVAL;
++-
++-	for (i = 0; i < len; i++) {
++-		hi = rtw_debugfs_hexval(hex[i * 2]);
++-		lo = rtw_debugfs_hexval(hex[i * 2 + 1]);
++-		if (hi < 0 || lo < 0)
++-			return -EINVAL;
++-		buf[i] = (hi << 4) | lo;
++-	}
++-
++-	return 0;
++-}
++-
++-static ssize_t rtw_debugfs_set_tx_pwr_override(struct file *filp,
++-					       const char __user *buffer,
++-					       size_t count, loff_t *loff)
+++/* Stores the plan only; while the TX lock is on, zeros go to the chip */
+++static ssize_t rtw_debugfs_set_tx_plan(struct file *filp,
+++				       const char __user *buffer,
+++				       size_t count, loff_t *loff)
++ {
++ 	struct seq_file *seqpriv = (struct seq_file *)filp->private_data;
++ 	struct rtw_debugfs_priv *debugfs_priv = seqpriv->private;
++ 	struct rtw_dev *rtwdev = debugfs_priv->rtwdev;
++-	struct rtw_txpwr_override *ov = &rtwdev->txpwr_ov;
++-	char tmp[520];
++-	char *tok[3];
++-	char *nl;
++-	int ret, i;
++-
++-	ret = rtw_debugfs_copy_from_user(tmp, sizeof(tmp), buffer, count, 5);
++-	if (ret)
++-		return ret;
++-
++-	nl = strchrnul(tmp, '\n');
++-	*nl = '\0';
+++	struct rtw8814a_txplan plan;
+++	char tmp[80];
+++	int ret;
++ 
++-	tok[0] = tmp;
++-	for (i = 1; i < 3; i++) {
++-		tok[i] = strchr(tok[i - 1], ' ');
++-		if (!tok[i])
++-			return -EINVAL;
++-		*tok[i]++ = '\0';
++-	}
+++	/* The helper cuts long input silently, refuse it instead */
+++	if (*loff || count >= sizeof(tmp))
+++		return -EINVAL;
++ 
++-	ret = rtw_debugfs_hex2buf(tok[0], ov->cck_2g, RTW_TXPWR_OV_2G_CH);
++-	if (ret)
++-		return ret;
++-	ret = rtw_debugfs_hex2buf(tok[1], ov->ht_2g, RTW_TXPWR_OV_2G_CH);
++-	if (ret)
++-		return ret;
++-	ret = rtw_debugfs_hex2buf(tok[2], ov->ht_5g, RTW_TXPWR_OV_5G_CH);
+++	ret = rtw_debugfs_copy_from_user(tmp, sizeof(tmp), buffer, count, 1);
++ 	if (ret)
++ 		return ret;
++ 
+++	if (strlen(tmp) != count || !rtw8814a_txplan_parse(tmp, &plan))
+++		return -EINVAL;
+++
++ 	mutex_lock(&rtwdev->mutex);
++-	ov->valid = true;
++-	rtw_phy_set_tx_power_level(rtwdev, rtwdev->hal.current_channel);
+++	if (!rtwdev->tx_locked) {
+++		mutex_unlock(&rtwdev->mutex);
+++		return -EBUSY;
+++	}
+++	rtwdev->txplan = plan;
++ 	mutex_unlock(&rtwdev->mutex);
++ 
++-	rtw_dbg(rtwdev, RTW_DBG_DEBUGFS, "tx power override applied\n");
++-
++ 	return count;
++ }
++ 
++-static int rtw_debugfs_get_tx_pwr_override(struct seq_file *m, void *v)
+++static int rtw_debugfs_get_tx_plan(struct seq_file *m, void *v)
++ {
++ 	struct rtw_debugfs_priv *debugfs_priv = m->private;
++ 	struct rtw_dev *rtwdev = debugfs_priv->rtwdev;
++-	struct rtw_txpwr_override *ov = &rtwdev->txpwr_ov;
+++	struct rtw8814a_txplan plan;
+++	bool locked;
+++	int ch;
++ 
++-	seq_printf(m, "%s\n", ov->valid ? "valid" : "unset");
++-	if (!ov->valid)
++-		return 0;
+++	mutex_lock(&rtwdev->mutex);
+++	plan = rtwdev->txplan;
+++	locked = rtwdev->tx_locked;
+++	mutex_unlock(&rtwdev->mutex);
++ 
++-	seq_printf(m, "cck_2g %*phN\n", RTW_TXPWR_OV_2G_CH, ov->cck_2g);
++-	seq_printf(m, "ht_2g %*phN\n", RTW_TXPWR_OV_2G_CH, ov->ht_2g);
++-	seq_printf(m, "ht_5g %*phN\n", RTW_TXPWR_OV_5G_CH, ov->ht_5g);
+++	seq_printf(m, "lock %s, plan %s, backoff %u\n", locked ? "on" : "off",
+++		   plan.valid ? "loaded" : "missing", plan.backoff);
+++	for (ch = 36; ch <= 48; ch += 4)
+++		seq_printf(m, "ch %d B %d C %d\n", ch,
+++			   rtw8814a_txplan_index(&plan, ch, true, RF_PATH_B),
+++			   rtw8814a_txplan_index(&plan, ch, true, RF_PATH_C));
++ 
++ 	return 0;
++ }
++@@ -1320,7 +1282,7 @@
++ 	.bb_41 = rtw_debug_priv_bb(0x4100),
++ 	.rf_dump = rtw_debug_priv_get(rf_dump),
++ 	.tx_pwr_tbl = rtw_debug_priv_get(tx_pwr_tbl),
++-	.tx_pwr_override = rtw_debug_priv_set_and_get(tx_pwr_override),
+++	.tx_plan = rtw_debug_priv_set_and_get(tx_plan),
++ 	.write_reg = rtw_debug_priv_set(write_reg),
++ 	.h2c = rtw_debug_priv_set(h2c),
++ 	.rf_write = rtw_debug_priv_set(rf_write),
++@@ -1372,6 +1334,9 @@
++ 	rtw_debugfs_add_rw(force_lowest_basic_rate);
++ 	rtw_debugfs_add_rw(dm_cap);
++ 
+++	if (rtwdev->chip->id == RTW_CHIP_TYPE_8814A)
+++		rtw_debugfs_add_rw(tx_plan);
+++
++ 	/* These can defeat the TX lock */
++ 	if (rtwdev->tx_locked)
++ 		return;
++@@ -1380,7 +1345,6 @@
++ 	rtw_debugfs_add_w(rf_write);
++ 	rtw_debugfs_add_rw(fix_rate);
++ 	rtw_debugfs_add_w(h2c);
++-	rtw_debugfs_add_rw(tx_pwr_override);
++ 	rtw_debugfs_add_rw(fw_crash);
++ }
++ 
++--- a/drivers/net/wireless/realtek/rtw88/fw.c
+++++ b/drivers/net/wireless/realtek/rtw88/fw.c
++@@ -1765,6 +1765,13 @@
++ 	u32 size;
++ 	int ret;
++ 
+++	/*
+++	 * TX lock: no beacon or other frame templates for the firmware. The
+++	 * firmware image itself does not come through here.
+++	 */
+++	if (rtwdev->tx_locked)
+++		return 0;
+++
++ 	buf = rtw_build_rsvd_page(rtwdev, &size);
++ 	if (!buf) {
++ 		rtw_err(rtwdev, "failed to build rsvd page pkt\n");
++--- a/drivers/net/wireless/realtek/rtw88/main.c
+++++ b/drivers/net/wireless/realtek/rtw88/main.c
++@@ -2512,7 +2512,7 @@
++ 
++ void rtw_core_enable_beacon(struct rtw_dev *rtwdev, bool enable)
++ {
++-	if (!rtwdev->ap_active)
+++	if (!rtwdev->ap_active || (enable && rtwdev->tx_locked))
++ 		return;
++ 
++ 	if (enable) {
++--- a/drivers/net/wireless/realtek/rtw88/main.h
+++++ b/drivers/net/wireless/realtek/rtw88/main.h
++@@ -2060,20 +2060,7 @@
++ 	u8 op_bw;
++ };
++ 
++-#define RTW_TXPWR_OV_2G_CH	14
++-#define RTW_TXPWR_OV_5G_CH	196
++-
++-/* Per-channel TX power indices taken from a board calibration blob, for
++- * boards whose module efuse has no calibration data (reads all 0xff).
++- * The values are the indices written to the chip's AGC table; 0 keeps the
++- * value computed from the efuse path for that rate.
++- */
++-struct rtw_txpwr_override {
++-	bool valid;
++-	u8 cck_2g[RTW_TXPWR_OV_2G_CH];
++-	u8 ht_2g[RTW_TXPWR_OV_2G_CH];
++-	u8 ht_5g[RTW_TXPWR_OV_5G_CH];
++-};
+++#include "rtw8814a_txplan.h"
++ 
++ struct rtw_dev {
++ 	struct ieee80211_hw *hw;
++@@ -2156,7 +2143,7 @@
++ 	char led_name[32];
++ 	struct led_classdev led_cdev;
++ 
++-	struct rtw_txpwr_override txpwr_ov;
+++	struct rtw8814a_txplan txplan;
++ 
++ 	/* hci related data, must be last */
++ 	u8 priv[] __aligned(sizeof(void *));
++--- a/drivers/net/wireless/realtek/rtw88/phy.c
+++++ b/drivers/net/wireless/realtek/rtw88/phy.c
++@@ -2302,41 +2302,6 @@
++ }
++ EXPORT_SYMBOL(rtw_phy_get_tx_power_index);
++ 
++-static u8 rtw_phy_get_txpwr_ov_index(struct rtw_dev *rtwdev, u8 ch, u8 rate,
++-				     u8 def)
++-{
++-	struct rtw_txpwr_override *ov = &rtwdev->txpwr_ov;
++-	u8 idx, val;
++-
++-	if (!ov->valid)
++-		return def;
++-
++-	if (ch >= 1 && ch <= RTW_TXPWR_OV_2G_CH) {
++-		idx = ch - 1;
++-		if (rate <= DESC_RATE11M)
++-			val = ov->cck_2g[idx];
++-		else
++-			val = ov->ht_2g[idx];
++-	} else if (ch > RTW_TXPWR_OV_2G_CH && ch <= RTW_TXPWR_OV_5G_CH) {
++-		val = ov->ht_5g[ch - 1];
++-	} else {
++-		return def;
++-	}
++-
++-	/* 0 marks an unset entry, keep the efuse-derived value */
++-	if (!val)
++-		return def;
++-
++-	/* the 8814A writer adds two index steps of its own */
++-	if (val > 2)
++-		val -= 2;
++-
++-	if (val > rtwdev->chip->max_power_index)
++-		val = rtwdev->chip->max_power_index;
++-
++-	return val;
++-}
++-
++ static void rtw_phy_set_tx_power_index_by_rs(struct rtw_dev *rtwdev,
++ 					     u8 ch, u8 path, u8 rs)
++ {
++@@ -2359,7 +2324,6 @@
++ 		rate = rates[i];
++ 		pwr_idx = rtw_phy_get_tx_power_index(rtwdev, path, rate,
++ 						     bw, ch, regd);
++-		pwr_idx = rtw_phy_get_txpwr_ov_index(rtwdev, ch, rate, pwr_idx);
++ 		hal->tx_pwr_tbl[path][rate] = pwr_idx;
++ 	}
++ }
++--- a/drivers/net/wireless/realtek/rtw88/rtw8814a.c
+++++ b/drivers/net/wireless/realtek/rtw88/rtw8814a.c
++@@ -178,6 +178,13 @@
++ 	/* 0x66: two chains, paths B and C */
++ 	if (of_property_read_bool(of_root, "realtek,wifi-5g-2t2r"))
++ 		map->trx_antenna_option = 0x66;
+++
+++	/*
+++	 * The stock driver uses swing 0x16a on all paths of this board. Two
+++	 * bits per path, 1 selects 0x16a. Erased would mean 0x200, 3 dB more.
+++	 */
+++	if (of_machine_is_compatible("mercury,gapm-7100e"))
+++		rtwdev->efuse.tx_bb_swing_setting_5g = 0x55;
++ }
++ #else
++ static void rtw8814a_apply_board_override(struct rtw_dev *rtwdev,
++@@ -1399,23 +1406,27 @@
++ }
++ 
++ /*
++- * Two-antenna boards have no efuse power data. Until the factory table has
++- * been loaded for this channel, and always on the unused paths and on
++- * 2.4 GHz, stay at the lowest index instead of using the efuse garbage.
+++ * Final register value. Two-antenna boards have no efuse power data, they use
+++ * the factory plan and nothing else: 0 on the unused paths, on 2.4 GHz and
+++ * wherever the plan refuses. Index 0 still transmits, the lock is what stops
+++ * frames.
++  */
++-static bool rtw8814a_tx_power_blocked(struct rtw_dev *rtwdev, u8 path)
+++static u8 rtw8814a_tx_power_final(struct rtw_dev *rtwdev, u8 path, u8 pwr_index)
++ {
++-	struct rtw_txpwr_override *ov = &rtwdev->txpwr_ov;
++-	u8 ch = rtwdev->hal.current_channel;
+++	struct rtw_hal *hal = &rtwdev->hal;
+++	int val;
++ 
++ 	if (rtwdev->tx_locked)
++-		return true;
+++		return 0;
+++
+++	if (hal->antenna_tx != BB_PATH_BC)
+++		return min_t(int, pwr_index + 2, rtwdev->chip->max_power_index);
++ 
++-	if (rtwdev->hal.antenna_tx != BB_PATH_BC)
++-		return false;
+++	val = rtw8814a_txplan_index(&rtwdev->txplan, hal->current_channel,
+++				    hal->current_band_width == RTW_CHANNEL_WIDTH_20,
+++				    path);
++ 
++-	return !(BIT(path) & BB_PATH_BC) || !ov->valid || ch <= 14 ||
++-	       ch > RTW_TXPWR_OV_5G_CH || !ov->ht_5g[ch - 1];
+++	return val < 0 ? 0 : val;
++ }
++ 
++ static void
++@@ -1429,11 +1440,8 @@
++ 	for (j = 0; j < rtw_rate_size[rs]; j++) {
++ 		rate = rtw_rate_section[rs][j];
++ 
++-		pwr_index = hal->tx_pwr_tbl[path][rate] + 2;
++-		if (pwr_index > rtwdev->chip->max_power_index)
++-			pwr_index = rtwdev->chip->max_power_index;
++-		if (rtw8814a_tx_power_blocked(rtwdev, path))
++-			pwr_index = 0;
+++		pwr_index = rtw8814a_tx_power_final(rtwdev, path,
+++						    hal->tx_pwr_tbl[path][rate]);
++ 
++ 		txagc_table_wd = 0x00801000;
++ 		txagc_table_wd |= (pwr_index << 24) | (path << 8) | rate;
++@@ -1461,7 +1469,9 @@
++ 		rtw8814a_set_tx_power_index_by_rate(rtwdev, path,
++ 						    RTW_RATE_SECTION_OFDM);
++ 
++-		if (test_bit(RTW_FLAG_SCANNING, rtwdev->flags))
+++		/* Two-antenna boards: never leave values of the last channel */
+++		if (test_bit(RTW_FLAG_SCANNING, rtwdev->flags) &&
+++		    hal->antenna_tx != BB_PATH_BC)
++ 			continue;
++ 
++ 		rtw8814a_set_tx_power_index_by_rate(rtwdev, path,
++@@ -2128,6 +2138,10 @@
++ {
++ 	struct rtw_dm_info *dm_info = &rtwdev->dm_info;
++ 
+++	/* Changes swing, TXAGC offset and IQK; no factory reference here */
+++	if (rtwdev->hal.antenna_tx == BB_PATH_BC)
+++		return;
+++
++ 	if (!dm_info->pwr_trk_triggered) {
++ 		rtw_write_rf(rtwdev, RF_PATH_A, RF_T_METER,
++ 			     GENMASK(17, 16), 0x03);
++--- a/drivers/net/wireless/realtek/rtw88/rtw8814a_txplan.h
+++++ b/drivers/net/wireless/realtek/rtw88/rtw8814a_txplan.h
++@@ -0,0 +1,140 @@
+++/* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
+++/*
+++ * Copyright (C) 2026 Dongwon Shin
+++ * Written with AI assistance: code by Claude (Anthropic).
+++ */
+++/*
+++ * TX power plan for the Mercury GAPM-7100E (RTL8814AR, paths B and C, empty
+++ * efuse). Pure integer code without kernel calls, so that the same file is
+++ * tested on a PC.
+++ *
+++ * One value per path for all rates: factory value minus backoff. The result
+++ * is the final register value. Nothing is clamped upwards: anything missing
+++ * or out of range is refused.
+++ */
+++#ifndef __RTW8814A_TXPLAN_H__
+++#define __RTW8814A_TXPLAN_H__
+++
+++#define TXPLAN_NUM_CH		4	/* 36, 40, 44, 48 */
+++#define TXPLAN_FACTORY_MIN	10
+++#define TXPLAN_FACTORY_MAX	45
+++#define TXPLAN_BACKOFF_MAX	30
+++#define TXPLAN_INDEX_MAX	34
+++#define TXPLAN_REFUSED		(-1)
+++
+++struct rtw8814a_txplan {
+++	bool valid;
+++	u8 backoff;
+++	u8 factory[TXPLAN_NUM_CH][2];	/* path B, path C */
+++};
+++
+++static inline int rtw8814a_txplan_slot(int ch)
+++{
+++	if (ch < 36 || ch > 48 || ch % 4)
+++		return TXPLAN_REFUSED;
+++	return (ch - 36) / 4;
+++}
+++
+++/* path: 1 is B, 2 is C. Returns 1..TXPLAN_INDEX_MAX or TXPLAN_REFUSED. */
+++static inline int rtw8814a_txplan_index(const struct rtw8814a_txplan *plan,
+++					int ch, bool bw20, int path)
+++{
+++	int slot = rtw8814a_txplan_slot(ch);
+++	int factory, val;
+++
+++	if (!plan->valid || !bw20 || slot < 0 || path < 1 || path > 2)
+++		return TXPLAN_REFUSED;
+++
+++	factory = plan->factory[slot][path - 1];
+++	if (factory < TXPLAN_FACTORY_MIN || factory > TXPLAN_FACTORY_MAX ||
+++	    plan->backoff > TXPLAN_BACKOFF_MAX)
+++		return TXPLAN_REFUSED;
+++
+++	val = factory - (int)plan->backoff;
+++	if (val < 1)
+++		return TXPLAN_REFUSED;
+++
+++	return val > TXPLAN_INDEX_MAX ? TXPLAN_INDEX_MAX : val;
+++}
+++
+++static inline bool rtw8814a_txplan_lit(const char **p, const char *lit)
+++{
+++	const char *s = *p;
+++
+++	while (*lit)
+++		if (*s++ != *lit++)
+++			return false;
+++	*p = s;
+++	return true;
+++}
+++
+++/* One or two decimal digits, no sign and no leading zero */
+++static inline int rtw8814a_txplan_num(const char **p)
+++{
+++	const char *s = *p;
+++	int val;
+++
+++	if (*s < '0' || *s > '9')
+++		return TXPLAN_REFUSED;
+++	val = *s++ - '0';
+++	if (*s >= '0' && *s <= '9') {
+++		if (!val)
+++			return TXPLAN_REFUSED;
+++		val = val * 10 + *s++ - '0';
+++	}
+++	if (*s >= '0' && *s <= '9')
+++		return TXPLAN_REFUSED;
+++	*p = s;
+++	return val;
+++}
+++
+++/*
+++ * Exact form, one optional newline at the end:
+++ *   backoff=0 36=B,C 40=B,C 44=B,C 48=B,C
+++ * Every channel must be usable on both paths. *out changes only on success.
+++ */
+++static inline bool rtw8814a_txplan_parse(const char *s,
+++					 struct rtw8814a_txplan *out)
+++{
+++	static const char * const key[TXPLAN_NUM_CH] = {
+++		" 36=", " 40=", " 44=", " 48="
+++	};
+++	struct rtw8814a_txplan tmp = {};
+++	int i, path, val;
+++
+++	if (!rtw8814a_txplan_lit(&s, "backoff="))
+++		return false;
+++	val = rtw8814a_txplan_num(&s);
+++	if (val < 0)
+++		return false;
+++	tmp.backoff = val;
+++
+++	for (i = 0; i < TXPLAN_NUM_CH; i++) {
+++		if (!rtw8814a_txplan_lit(&s, key[i]))
+++			return false;
+++		for (path = 0; path < 2; path++) {
+++			if (path && !rtw8814a_txplan_lit(&s, ","))
+++				return false;
+++			val = rtw8814a_txplan_num(&s);
+++			if (val < 0)
+++				return false;
+++			tmp.factory[i][path] = val;
+++		}
+++	}
+++	if (*s == '\n')
+++		s++;
+++	if (*s)
+++		return false;
+++
+++	tmp.valid = true;
+++	for (i = 0; i < TXPLAN_NUM_CH; i++)
+++		for (path = 1; path <= 2; path++)
+++			if (rtw8814a_txplan_index(&tmp, 36 + 4 * i, true,
+++						  path) < 0)
+++				return false;
+++
+++	*out = tmp;
+++	return true;
+++}
+++
+++#endif
+diff --git a/package/kernel/mac80211/patches/rtl/110-rtw88-8814a-tx-arm.patch b/package/kernel/mac80211/patches/rtl/110-rtw88-8814a-tx-arm.patch
+new file mode 100644
+index 0000000000..c92027174f
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/110-rtw88-8814a-tx-arm.patch
+@@ -0,0 +1,298 @@
++Subject: [PATCH] wifi: rtw88: 8814a: transmit build for the GAPM-7100E
++
++DRAFT for the Mercury GAPM-7100E RAM test. The transmitter starts locked.
++Writing 1 to debugfs tx_arm opens it, only on this board, with the factory
++power plan loaded and while the radio is off. Frames, beacons and frame
++templates then pass on channels 36 to 48 at 20 MHz only. No IQ calibration.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++Reviewed with: Codex / ChatGPT (OpenAI)
++
++---
++--- a/drivers/net/wireless/realtek/rtw88/debug.c
+++++ b/drivers/net/wireless/realtek/rtw88/debug.c
++@@ -2,6 +2,7 @@
++ /* Copyright(c) 2018-2019  Realtek Corporation
++  */
++ 
+++#include <linux/of.h>
++ #include <linux/debugfs.h>
++ #include <linux/seq_file.h>
++ #include "main.h"
++@@ -83,6 +84,7 @@
++ 	struct rtw_debugfs_priv rf_dump;
++ 	struct rtw_debugfs_priv tx_pwr_tbl;
++ 	struct rtw_debugfs_priv tx_plan;
+++	struct rtw_debugfs_priv tx_arm;
++ 	struct rtw_debugfs_priv write_reg;
++ 	struct rtw_debugfs_priv h2c;
++ 	struct rtw_debugfs_priv rf_write;
++@@ -1186,6 +1188,53 @@
++ 	return count;
++ }
++ 
+++/*
+++ * "1" arms the transmitter: only on this board, with a loaded plan and while
+++ * the radio is off, so that everything is initialised after it. "0" locks
+++ * again at any time.
+++ */
+++static ssize_t rtw_debugfs_set_tx_arm(struct file *filp,
+++				      const char __user *buffer,
+++				      size_t count, loff_t *loff)
+++{
+++	struct rtw_debugfs_priv *debugfs_priv = filp->private_data;
+++	struct rtw_dev *rtwdev = debugfs_priv->rtwdev;
+++	bool arm;
+++	int ret;
+++
+++	ret = kstrtobool_from_user(buffer, count, &arm);
+++	if (ret)
+++		return ret;
+++
+++	mutex_lock(&rtwdev->mutex);
+++	if (arm) {
+++		if (!of_machine_is_compatible("mercury,gapm-7100e") ||
+++		    rtwdev->efuse.rfe_option != 4 ||
+++		    rtwdev->efuse.tx_bb_swing_setting_5g != 0x55 ||
+++		    rtwdev->hal.antenna_tx != BB_PATH_BC ||
+++		    !rtwdev->txplan.valid) {
+++			ret = -EPERM;
+++		} else if (test_bit(RTW_FLAG_RUNNING, rtwdev->flags)) {
+++			ret = -EBUSY;
+++		} else {
+++			WRITE_ONCE(rtwdev->tx_locked, false);
+++			rtw_info(rtwdev, "TX ARMED\n");
+++		}
+++	} else {
+++		WRITE_ONCE(rtwdev->tx_locked, true);
+++		if (test_bit(RTW_FLAG_RUNNING, rtwdev->flags)) {
+++			rtw_write32_clr(rtwdev, REG_BCN_CTRL, BIT_EN_BCN_FUNCTION);
+++			rtw_write8_set(rtwdev, REG_TXPAUSE, 0x3f);
+++			rtw_phy_set_tx_power_level(rtwdev,
+++						   rtwdev->hal.current_channel);
+++		}
+++		rtw_info(rtwdev, "TX locked again\n");
+++	}
+++	mutex_unlock(&rtwdev->mutex);
+++
+++	return ret ? ret : count;
+++}
+++
++ static int rtw_debugfs_get_tx_plan(struct seq_file *m, void *v)
++ {
++ 	struct rtw_debugfs_priv *debugfs_priv = m->private;
++@@ -1283,6 +1332,7 @@
++ 	.rf_dump = rtw_debug_priv_get(rf_dump),
++ 	.tx_pwr_tbl = rtw_debug_priv_get(tx_pwr_tbl),
++ 	.tx_plan = rtw_debug_priv_set_and_get(tx_plan),
+++	.tx_arm = rtw_debug_priv_set(tx_arm),
++ 	.write_reg = rtw_debug_priv_set(write_reg),
++ 	.h2c = rtw_debug_priv_set(h2c),
++ 	.rf_write = rtw_debug_priv_set(rf_write),
++@@ -1334,8 +1384,10 @@
++ 	rtw_debugfs_add_rw(force_lowest_basic_rate);
++ 	rtw_debugfs_add_rw(dm_cap);
++ 
++-	if (rtwdev->chip->id == RTW_CHIP_TYPE_8814A)
+++	if (rtwdev->chip->id == RTW_CHIP_TYPE_8814A) {
++ 		rtw_debugfs_add_rw(tx_plan);
+++		rtw_debugfs_add_w(tx_arm);
+++	}
++ 
++ 	/* These can defeat the TX lock */
++ 	if (rtwdev->tx_locked)
++--- a/drivers/net/wireless/realtek/rtw88/fw.c
+++++ b/drivers/net/wireless/realtek/rtw88/fw.c
++@@ -1769,7 +1769,7 @@
++ 	 * TX lock: no beacon or other frame templates for the firmware. The
++ 	 * firmware image itself does not come through here.
++ 	 */
++-	if (rtwdev->tx_locked)
+++	if (rtw_tx_blocked(rtwdev))
++ 		return 0;
++ 
++ 	buf = rtw_build_rsvd_page(rtwdev, &size);
++--- a/drivers/net/wireless/realtek/rtw88/mac80211.c
+++++ b/drivers/net/wireless/realtek/rtw88/mac80211.c
++@@ -466,7 +466,7 @@
++ 	struct rtw_dev *rtwdev = hw->priv;
++ 	const struct rtw_chip_info *chip = rtwdev->chip;
++ 
++-	if (rtwdev->tx_locked)
+++	if (rtw_tx_blocked(rtwdev))
++ 		return -EPERM;
++ 
++ 	mutex_lock(&rtwdev->mutex);
++@@ -888,8 +888,8 @@
++ 	struct rtw_dev *rtwdev = hw->priv;
++ 	int ret;
++ 
++-	/* TX lock: mac80211 honours NO_IR, the firmware scan is not trusted */
++-	if (rtwdev->tx_locked ||
+++	/* mac80211 honours NO_IR, the firmware scan is not trusted */
+++	if (rtwdev->chip->id == RTW_CHIP_TYPE_8814A ||
++ 	    !rtw_fw_feature_check(&rtwdev->fw, FW_FEATURE_SCAN_OFFLOAD))
++ 		return 1;
++ 
++--- a/drivers/net/wireless/realtek/rtw88/main.c
+++++ b/drivers/net/wireless/realtek/rtw88/main.c
++@@ -677,6 +677,9 @@
++ 					      fw_recovery_work);
++ 
++ 	mutex_lock(&rtwdev->mutex);
+++	/* Never send again by itself after a firmware crash */
+++	if (rtwdev->chip->id == RTW_CHIP_TYPE_8814A)
+++		WRITE_ONCE(rtwdev->tx_locked, true);
++ 	__fw_recovery_work(rtwdev);
++ 	mutex_unlock(&rtwdev->mutex);
++ 
++@@ -1693,8 +1696,9 @@
++ }
++ 
++ /*
++- * Diagnostic build: advertise a receive-only device. NO_IR makes every scan
++- * passive; beacon hints would clear it again.
+++ * RTL8814A test build: only channels 36 to 48 at 20 MHz may be used for
+++ * sending. NO_IR makes the rest receive-only; beacon hints would clear it
+++ * again. These flags add to the rules of the country, they lift nothing.
++  */
++ static void rtw_apply_tx_lock(struct ieee80211_hw *hw)
++ {
++@@ -1706,11 +1710,18 @@
++ 		if (!sband)
++ 			continue;
++ 		for (i = 0; i < sband->n_channels; i++)
++-			sband->channels[i].flags |= IEEE80211_CHAN_NO_IR;
+++			if (rtw8814a_txplan_slot(sband->channels[i].hw_value) < 0)
+++				sband->channels[i].flags |= IEEE80211_CHAN_NO_IR;
+++			else
+++				sband->channels[i].flags |=
+++					IEEE80211_CHAN_NO_HT40 |
+++					IEEE80211_CHAN_NO_80MHZ |
+++					IEEE80211_CHAN_NO_160MHZ;
++ 	}
++ 
++ 	hw->wiphy->regulatory_flags |= REGULATORY_DISABLE_BEACON_HINTS;
++-	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+++	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
+++				     BIT(NL80211_IFTYPE_AP);
++ }
++ 
++ static void rtw_set_supported_band(struct ieee80211_hw *hw,
++@@ -2128,7 +2139,7 @@
++ {
++ 	int ret;
++ 
++-	/* No property or parameter lifts this: it takes another build */
+++	/* Lifted by debugfs tx_arm only, see there */
++ 	rtwdev->tx_locked = rtwdev->chip->id == RTW_CHIP_TYPE_8814A;
++ 
++ 	ret = rtw_chip_parameter_setup(rtwdev);
++@@ -2151,7 +2162,7 @@
++ 
++ 	if (rtwdev->tx_locked)
++ 		rtw_info(rtwdev,
++-			 "TX LOCKED (diagnostic build): rfe=%u nss=%u tx=%#x rx=%#x xtal=%#x swing5g=%#x thermal=%#x\n",
+++			 "TX LOCKED until armed: rfe=%u nss=%u tx=%#x rx=%#x xtal=%#x swing5g=%#x thermal=%#x\n",
++ 			 rtwdev->efuse.rfe_option, rtwdev->efuse.hw_cap.nss,
++ 			 rtwdev->hal.antenna_tx, rtwdev->hal.antenna_rx,
++ 			 rtwdev->efuse.crystal_cap,
++@@ -2512,7 +2523,7 @@
++ 
++ void rtw_core_enable_beacon(struct rtw_dev *rtwdev, bool enable)
++ {
++-	if (!rtwdev->ap_active || (enable && rtwdev->tx_locked))
+++	if (!rtwdev->ap_active || (enable && rtw_tx_blocked(rtwdev)))
++ 		return;
++ 
++ 	if (enable) {
++--- a/drivers/net/wireless/realtek/rtw88/main.h
+++++ b/drivers/net/wireless/realtek/rtw88/main.h
++@@ -2137,7 +2137,7 @@
++ 	bool need_rfk;
++ 	struct completion fw_scan_density;
++ 	bool ap_active;
++-	bool tx_locked;	/* diagnostic build: never transmit */
+++	bool tx_locked;	/* 8814A: set at probe, cleared by tx_arm only */
++ 
++ 	bool led_registered;
++ 	char led_name[32];
++@@ -2149,6 +2149,25 @@
++ 	u8 priv[] __aligned(sizeof(void *));
++ };
++ 
+++/*
+++ * RTL8814A: frames leave only when armed, on a channel of the factory plan
+++ * and at 20 MHz. Other chips are not affected.
+++ */
+++static inline bool rtw_tx_blocked(struct rtw_dev *rtwdev)
+++{
+++	const struct rtw_hal *hal = &rtwdev->hal;
+++	bool bw20 = hal->current_band_width == RTW_CHANNEL_WIDTH_20;
+++
+++	if (rtwdev->chip->id != RTW_CHIP_TYPE_8814A)
+++		return false;
+++
+++	return READ_ONCE(rtwdev->tx_locked) ||
+++	       rtw8814a_txplan_index(&rtwdev->txplan, hal->current_channel,
+++				     bw20, RF_PATH_B) < 0 ||
+++	       rtw8814a_txplan_index(&rtwdev->txplan, hal->current_channel,
+++				     bw20, RF_PATH_C) < 0;
+++}
+++
++ #include "hci.h"
++ 
++ static inline bool rtw_is_assoc(struct rtw_dev *rtwdev)
++--- a/drivers/net/wireless/realtek/rtw88/pci.c
+++++ b/drivers/net/wireless/realtek/rtw88/pci.c
++@@ -954,7 +954,7 @@
++ 	int ret;
++ 
++ 	/* Backstop, tx.c drops frames first */
++-	if (rtwdev->tx_locked)
+++	if (rtw_tx_blocked(rtwdev))
++ 		return -EPERM;
++ 
++ 	ret = rtw_pci_tx_write_data(rtwdev, pkt_info, skb, queue);
++--- a/drivers/net/wireless/realtek/rtw88/rtw8814a.c
+++++ b/drivers/net/wireless/realtek/rtw88/rtw8814a.c
++@@ -1943,6 +1943,18 @@
++ 	if (rtwdev->tx_locked)
++ 		return;
++ 
+++	/*
+++	 * Two-antenna boards: no calibration yet. Switch the TX correction off,
+++	 * as this driver does after a failed TX IQK. RX stays as it was tested.
+++	 */
+++	if (rtwdev->hal.antenna_tx == BB_PATH_BC) {
+++		rtw_write32_mask(rtwdev, REG_TX_AGC_A, BIT(0), 0x0);
+++		rtw_write32_mask(rtwdev, REG_TX_AGC_B, BIT(0), 0x0);
+++		rtw_write32_mask(rtwdev, REG_TX_AGC_C, BIT(0), 0x0);
+++		rtw_write32_mask(rtwdev, REG_TX_AGC_D, BIT(0), 0x0);
+++		return;
+++	}
+++
++ 	rtw8814a_iqk_backup_mac_bb(rtwdev, mac_backup, bb_backup,
++ 				   backup_mac_reg, backup_bb_reg);
++ 	rtw8814a_iqk_afe_setting(rtwdev, true);
++--- a/drivers/net/wireless/realtek/rtw88/tx.c
+++++ b/drivers/net/wireless/realtek/rtw88/tx.c
++@@ -559,7 +559,7 @@
++ 	struct rtw_tx_pkt_info pkt_info = {0};
++ 	int ret;
++ 
++-	if (rtwdev->tx_locked) {
+++	if (rtw_tx_blocked(rtwdev)) {
++ 		dev_warn_ratelimited(rtwdev->dev, "TX lock: frame dropped\n");
++ 		goto out;
++ 	}
++@@ -619,7 +619,7 @@
++ 	struct rtw_tx_pkt_info pkt_info = {0};
++ 	int ret;
++ 
++-	if (rtwdev->tx_locked) {
+++	if (rtw_tx_blocked(rtwdev)) {
++ 		dev_warn_ratelimited(rtwdev->dev, "TX lock: frame dropped\n");
++ 		ieee80211_free_txskb(rtwdev->hw, skb);
++ 		return 0;
+diff --git a/package/kernel/mac80211/patches/rtl/111-rtw88-8814a-txplan-80mhz.patch b/package/kernel/mac80211/patches/rtl/111-rtw88-8814a-txplan-80mhz.patch
+new file mode 100644
+index 0000000000..9a9c12887a
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/111-rtw88-8814a-txplan-80mhz.patch
+@@ -0,0 +1,159 @@
++Subject: [PATCH] wifi: rtw88: 8814a: GAPM-7100E, 40 and 80 MHz in the power plan
++
++DRAFT. A wide channel uses the lowest factory value of the 20 MHz channels it
++covers. Still channels 36 to 48 only.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++Reviewed with: Codex / ChatGPT (OpenAI)
++
++---
++--- a/drivers/net/wireless/realtek/rtw88/debug.c
+++++ b/drivers/net/wireless/realtek/rtw88/debug.c
++@@ -1252,8 +1252,8 @@
++ 		   plan.valid ? "loaded" : "missing", plan.backoff);
++ 	for (ch = 36; ch <= 48; ch += 4)
++ 		seq_printf(m, "ch %d B %d C %d\n", ch,
++-			   rtw8814a_txplan_index(&plan, ch, true, RF_PATH_B),
++-			   rtw8814a_txplan_index(&plan, ch, true, RF_PATH_C));
+++			   rtw8814a_txplan_index(&plan, ch, 20, RF_PATH_B),
+++			   rtw8814a_txplan_index(&plan, ch, 20, RF_PATH_C));
++ 
++ 	return 0;
++ }
++--- a/drivers/net/wireless/realtek/rtw88/main.c
+++++ b/drivers/net/wireless/realtek/rtw88/main.c
++@@ -1696,7 +1696,7 @@
++ }
++ 
++ /*
++- * RTL8814A test build: only channels 36 to 48 at 20 MHz may be used for
+++ * RTL8814A test build: only channels 36 to 48, up to 80 MHz, may be used for
++  * sending. NO_IR makes the rest receive-only; beacon hints would clear it
++  * again. These flags add to the rules of the country, they lift nothing.
++  */
++@@ -1714,8 +1714,6 @@
++ 				sband->channels[i].flags |= IEEE80211_CHAN_NO_IR;
++ 			else
++ 				sband->channels[i].flags |=
++-					IEEE80211_CHAN_NO_HT40 |
++-					IEEE80211_CHAN_NO_80MHZ |
++ 					IEEE80211_CHAN_NO_160MHZ;
++ 	}
++ 
++--- a/drivers/net/wireless/realtek/rtw88/main.h
+++++ b/drivers/net/wireless/realtek/rtw88/main.h
++@@ -2149,23 +2149,38 @@
++ 	u8 priv[] __aligned(sizeof(void *));
++ };
++ 
+++/* 0 is refused by the plan */
+++static inline int rtw_tx_plan_width(const struct rtw_hal *hal)
+++{
+++	switch (hal->current_band_width) {
+++	case RTW_CHANNEL_WIDTH_20:
+++		return 20;
+++	case RTW_CHANNEL_WIDTH_40:
+++		return 40;
+++	case RTW_CHANNEL_WIDTH_80:
+++		return 80;
+++	default:
+++		return 0;
+++	}
+++}
+++
++ /*
++- * RTL8814A: frames leave only when armed, on a channel of the factory plan
++- * and at 20 MHz. Other chips are not affected.
+++ * RTL8814A: frames leave only when armed and on a channel whose whole width
+++ * is in the factory plan. Other chips are not affected.
++  */
++ static inline bool rtw_tx_blocked(struct rtw_dev *rtwdev)
++ {
++ 	const struct rtw_hal *hal = &rtwdev->hal;
++-	bool bw20 = hal->current_band_width == RTW_CHANNEL_WIDTH_20;
+++	int width = rtw_tx_plan_width(hal);
++ 
++ 	if (rtwdev->chip->id != RTW_CHIP_TYPE_8814A)
++ 		return false;
++ 
++ 	return READ_ONCE(rtwdev->tx_locked) ||
++ 	       rtw8814a_txplan_index(&rtwdev->txplan, hal->current_channel,
++-				     bw20, RF_PATH_B) < 0 ||
+++				     width, RF_PATH_B) < 0 ||
++ 	       rtw8814a_txplan_index(&rtwdev->txplan, hal->current_channel,
++-				     bw20, RF_PATH_C) < 0;
+++				     width, RF_PATH_C) < 0;
++ }
++ 
++ #include "hci.h"
++--- a/drivers/net/wireless/realtek/rtw88/rtw8814a.c
+++++ b/drivers/net/wireless/realtek/rtw88/rtw8814a.c
++@@ -1423,7 +1423,7 @@
++ 		return min_t(int, pwr_index + 2, rtwdev->chip->max_power_index);
++ 
++ 	val = rtw8814a_txplan_index(&rtwdev->txplan, hal->current_channel,
++-				    hal->current_band_width == RTW_CHANNEL_WIDTH_20,
+++				    rtw_tx_plan_width(hal),
++ 				    path);
++ 
++ 	return val < 0 ? 0 : val;
++--- a/drivers/net/wireless/realtek/rtw88/rtw8814a_txplan.h
+++++ b/drivers/net/wireless/realtek/rtw88/rtw8814a_txplan.h
++@@ -31,22 +31,38 @@
++ 	return (ch - 36) / 4;
++ }
++ 
++-/* path: 1 is B, 2 is C. Returns 1..TXPLAN_INDEX_MAX or TXPLAN_REFUSED. */
+++/*
+++ * ch: center channel, width: 20, 40 or 80 MHz, path: 1 is B, 2 is C.
+++ * Returns 1..TXPLAN_INDEX_MAX or TXPLAN_REFUSED. A wide channel takes the
+++ * lowest factory value of the 20 MHz channels it covers, and all of them
+++ * must be in the plan.
+++ */
++ static inline int rtw8814a_txplan_index(const struct rtw8814a_txplan *plan,
++-					int ch, bool bw20, int path)
+++					int ch, int width, int path)
++ {
++-	int slot = rtw8814a_txplan_slot(ch);
++-	int factory, val;
+++	int factory, val, slot, sub, n = width / 20;
+++	int lowest = TXPLAN_FACTORY_MAX;
++ 
++-	if (!plan->valid || !bw20 || slot < 0 || path < 1 || path > 2)
+++	if (!plan->valid || (width != 20 && width != 40 && width != 80) ||
+++	    path < 1 || path > 2 || plan->backoff > TXPLAN_BACKOFF_MAX)
++ 		return TXPLAN_REFUSED;
++ 
++-	factory = plan->factory[slot][path - 1];
++-	if (factory < TXPLAN_FACTORY_MIN || factory > TXPLAN_FACTORY_MAX ||
++-	    plan->backoff > TXPLAN_BACKOFF_MAX)
+++	/* 40 MHz pairs are 36+40 and 44+48 only */
+++	if (width == 40 && ch != 38 && ch != 46)
++ 		return TXPLAN_REFUSED;
++ 
++-	val = factory - (int)plan->backoff;
+++	for (sub = 0; sub < n; sub++) {
+++		slot = rtw8814a_txplan_slot(ch - 2 * (n - 1) + 4 * sub);
+++		if (slot < 0)
+++			return TXPLAN_REFUSED;
+++		factory = plan->factory[slot][path - 1];
+++		if (factory < TXPLAN_FACTORY_MIN || factory > TXPLAN_FACTORY_MAX)
+++			return TXPLAN_REFUSED;
+++		if (factory < lowest)
+++			lowest = factory;
+++	}
+++
+++	val = lowest - (int)plan->backoff;
++ 	if (val < 1)
++ 		return TXPLAN_REFUSED;
++ 
++@@ -125,7 +141,7 @@
++ 	tmp.valid = true;
++ 	for (i = 0; i < TXPLAN_NUM_CH; i++)
++ 		for (path = 1; path <= 2; path++)
++-			if (rtw8814a_txplan_index(&tmp, 36 + 4 * i, true,
+++			if (rtw8814a_txplan_index(&tmp, 36 + 4 * i, 20,
++ 						  path) < 0)
++ 				return false;
++ 

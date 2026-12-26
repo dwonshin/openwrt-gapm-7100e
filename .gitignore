@@ -1,0 +1,9 @@
+# Data of a single router: never commit
+backup/
+*.bin
+base.sums
+plan-2g
+plan-5g
+*.log
+*.out
+__pycache__/

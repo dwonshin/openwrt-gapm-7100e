@@ -1,0 +1,101 @@
+# OpenWrt on the LG U+ GAPM-7100E
+
+[한국어](README.ko.md)
+
+Patches, tools and notes to run OpenWrt with Linux 6.18 on the Mercury GAPM-7100E, a Wi-Fi router that LG U+ gave to its customers in Korea around 2018. OpenWrt does not support this model.
+
+> **Tested on one router only.** You can brick yours. If the boot loader is damaged, the only way back is a flash programmer. Radio output power was never measured. No warranty of any kind.
+
+![Main parts on the board: 5 GHz and 2.4 GHz radio, flash, CPU under the heat sink, memory](docs/images/board-map.jpg)
+
+## What works
+
+| Part | State |
+|---|---|
+| Start from flash | Yes, from the spare slot. The stock firmware stays in slot 1 |
+| Update with `sysupgrade` | Yes, settings are kept |
+| Wired network | WAN and LAN 4 tested. The other LAN ports use the same driver |
+| 5 GHz (RTL8814AR) | Yes, as access point **or** client, channels 36 to 48, up to 80 MHz. 194 Mbit/s down through WAN, limited by the CPU |
+| 2.4 GHz (RTL8192ER) | Yes, 20 MHz. About 30 Mbit/s down at 3 m, varies a lot |
+| Wireless bridge | Yes, with `relayd`, see [docs/bridge.md](docs/bridge.md) |
+| Second CPU core | Off (`maxcpus=1`). Do not turn it on: data could be damaged silently. Not tried |
+| USB | Not supported yet |
+
+| Hardware | |
+|---|---|
+| CPU | Realtek RTL8198C, MIPS 1074Kc, big endian, 1 GHz |
+| Memory, flash | 128 MB, 32 MB SPI NOR (MX25L25735F) |
+| Console | UART J1, 3.3 V, **38400** baud |
+
+## What you need
+
+- A Raspberry Pi with serial port and Ethernet. The tools were written for it and use its `pinctrl` command.
+- Three wires, a multimeter, a screwdriver
+- A Linux machine to build OpenWrt
+- A router you can afford to lose
+
+## Steps
+
+1. [Open the case and connect the UART](docs/hardware.md)
+2. [Back up the flash, start from RAM, install](docs/install.md)
+3. Optional: [use it as a wireless bridge](docs/bridge.md)
+
+How the flash and the stock loader work: [docs/flash-and-loader.md](docs/flash-and-loader.md)
+
+## Build
+
+The patches go on top of the RTL8198C work by [undisputed-seraphim](https://github.com/undisputed-seraphim/openwrt), who ported OpenWrt to the Askey AP5100W. Without that work this project would not exist.
+
+```bash
+git clone -b rtl8198c_ap5100w https://github.com/undisputed-seraphim/openwrt
+cd openwrt
+git checkout 5e72802aa3da48f349c1e40ad8e16974924665cd
+git apply --index ../openwrt-gapm-7100e/patches/*.patch
+cp ../openwrt-gapm-7100e/config.seed .config
+cp ../openwrt-gapm-7100e/feeds.conf .
+./scripts/feeds update -a
+./scripts/feeds install -a
+make defconfig
+make -j"$(nproc)"
+```
+
+Results in `bin/targets/realtek/rtl8198c/`:
+
+| File | Use |
+|---|---|
+| `…gapm-7100e-installer-initramfs-kernel.bin` | Starts from RAM, writes nothing by itself. For the first installation |
+| `…gapm-7100e-squashfs-sysupgrade.tar` | The system for slot 2, and later updates |
+
+The four patches give exactly the source tree of the firmware that runs on the author's router. That firmware was built in an existing build folder. There is no ready-made firmware here yet. It is planned as a test release.
+
+## Good to know
+
+- **The radios start locked.** They send only after the power values from the factory data of *your* router are loaded. `tools/power_plans.py` makes them from your backup.
+- The country is preset to US. Set your own country in the Wi-Fi settings.
+- Default address: `192.168.77.1`. No password at first, Wi-Fi off, like plain OpenWrt.
+
+## Patches
+
+| File | Content |
+|---|---|
+| `patches/0001` | Board: device tree, flash driver that can only write slot 2, SPI and PCIe fixes, image format |
+| `patches/0002` | 5 GHz: `rtw88` for this board, power plan, transmit lock |
+| `patches/0003` | 2.4 GHz: `rtl8192ee` on a big endian CPU, power plan, transmit lock, bug fixes |
+| `patches/0004` | `sysupgrade` for slot 2, board setup at start |
+| `upstream/` | Three fixes for `rtl8192ee`, sent to the Linux developers on 2026-12-25. **Sent, not accepted.** One bug has been in Linux since 2015: the last received frame waited until another one arrived |
+
+## Tests
+
+The tools run against a simulated router, no hardware needed:
+
+```bash
+for t in tests/*_simulate.py; do python3 "$t" | tail -n 1; done
+```
+
+## Who made this
+
+Dongwon Shin, with AI. Most of the code was written by Claude (Anthropic) and reviewed by Codex (OpenAI), see [AUTHORS.md](AUTHORS.md). The story, in Korean: [part 1](https://athros.net/posts/2026-12-25-gapm-7100e-openwrt-part-1/), [part 2](https://athros.net/posts/2026-12-25-gapm-7100e-openwrt-part-2/), [part 3](https://athros.net/posts/2026-12-25-gapm-7100e-openwrt-part-3/).
+
+If you try it on your router, please open an issue and say how it went, also if it failed. **Do not upload your backup or stock firmware:** they hold MAC addresses and keys.
+
+Licence: GPL-2.0-only, like OpenWrt and Linux. Files with their own licence line keep it. This project has no connection to LG U+, Mercury or Realtek.

@@ -1,0 +1,1452 @@
+diff --git a/target/linux/realtek/base-files/etc/board.d/02_network b/target/linux/realtek/base-files/etc/board.d/02_network
+index fbc71569bf..0ab1ba7f86 100644
+--- a/target/linux/realtek/base-files/etc/board.d/02_network
++++ b/target/linux/realtek/base-files/etc/board.d/02_network
+@@ -32,6 +32,10 @@ realtek_setup_interfaces()
+ 	askey,ap5100w)
+ 		ucidef_set_interface_lan "eth3 eth4"
+ 		;;
++	mercury,gapm-7100e)
++		ucidef_set_interfaces_lan_wan "eth1 eth2 eth3 eth4" "eth0"
++		ucidef_set_interface "lan" ipaddr "192.168.77.1"
++		;;
+ 	buffalo,wsr-1500ax2s)
+ 		ucidef_set_interfaces_lan_wan "$lan_list" "wan"
+ 		;;
+diff --git a/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e-installer.dts b/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e-installer.dts
+new file mode 100644
+index 0000000000..8537396fb1
+--- /dev/null
++++ b/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e-installer.dts
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * Copyright (C) 2026 Dongwon Shin
++ * Written with AI assistance: code by Claude (Anthropic).
++ *
++ * DRAFT for the Mercury GAPM-7100E, installer started from RAM. The flash
++ * driver keeps writes locked until slot2_write is set.
++ * CPU, memory, UART, wired Ethernet and PCIe (Wi-Fi). No USB.
++ *
++ * PCIe uses the SoC defaults. The reset lines and the common PHY values in
++ * rtl8198c.dtsi and the drivers match the stock kernel of this board.
++ */
++
++#include "rtl8198c.dtsi"
++
++/ {
++	compatible = "mercury,gapm-7100e", "realtek,rtl8198c-soc";
++	model = "Mercury GAPM-7100E (RAM installer)";
++
++	/*
++	 * 5 GHz radio (RTL8814AR, empty efuse). Front-end type and antenna
++	 * count come from the stock driver. The crystal trim is the factory
++	 * value of the test unit and must be read from flash later.
++	 */
++	realtek,wifi-rfe-option = <4>;
++	realtek,wifi-5g-2t2r;
++	realtek,wifi-5g-xtal-cap = <0x20>;
++
++	/*
++	 * One CPU only for now: the kernel warns about D-cache aliasing with
++	 * two cores, and that is not understood yet.
++	 */
++	chosen {
++		bootargs = "console=ttyS0,38400 maxcpus=1";
++	};
++
++	/* 128 MiB: assumed from one ESMT M15T1G1664A on the board. */
++	memory@0 {
++		device_type = "memory";
++		reg = <0x0 0x08000000>;
++	};
++};
++
++/*
++ * All five internal PHY ports are exposed: which jack is which port is not
++ * known yet. The address is a locally administered placeholder.
++ */
++&eth {
++	status = "okay";
++	local-mac-address = [02 71 00 0e 00 00];
++};
++
++&xhci {
++	status = "disabled";
++};
++&soc {
++	spi@1200 {
++		compatible = "realtek,rtl8198c-spi";
++		reg = <0x1200 0x10>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		/*
++		 * Chip select, length, ready and data layout match the boot
++		 * loader's own accesses; its clock divider is left as it is.
++		 */
++
++		flash@0 {
++			compatible = "mercury,gapm-7100e-nor";
++			reg = <0>;
++			spi-max-frequency = <50000000>;
++		};
++	};
++};
+diff --git a/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e.dts b/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e.dts
+new file mode 100644
+index 0000000000..b9d2921c27
+--- /dev/null
++++ b/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e.dts
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * Copyright (C) 2026 Dongwon Shin
++ * Written with AI assistance: code by Claude (Anthropic).
++ *
++ * DRAFT for the Mercury GAPM-7100E, installed in flash slot 2.
++ * CPU, memory, UART, wired Ethernet and PCIe (Wi-Fi). No USB.
++ *
++ * PCIe uses the SoC defaults. The reset lines and the common PHY values in
++ * rtl8198c.dtsi and the drivers match the stock kernel of this board.
++ */
++
++#include "rtl8198c.dtsi"
++
++/ {
++	compatible = "mercury,gapm-7100e", "realtek,rtl8198c-soc";
++	model = "Mercury GAPM-7100E";
++
++	/*
++	 * 5 GHz radio (RTL8814AR, empty efuse). Front-end type and antenna
++	 * count come from the stock driver. The crystal trim is the factory
++	 * value of the test unit and must be read from flash later.
++	 */
++	realtek,wifi-rfe-option = <4>;
++	realtek,wifi-5g-2t2r;
++	realtek,wifi-5g-xtal-cap = <0x20>;
++
++	/*
++	 * One CPU only for now: the kernel warns about D-cache aliasing with
++	 * two cores, and that is not understood yet.
++	 */
++	chosen {
++		bootargs = "console=ttyS0,38400 maxcpus=1";
++	};
++
++	/* 128 MiB: assumed from one ESMT M15T1G1664A on the board. */
++	memory@0 {
++		device_type = "memory";
++		reg = <0x0 0x08000000>;
++	};
++};
++
++/*
++ * All five internal PHY ports are exposed: which jack is which port is not
++ * known yet. The address is a locally administered placeholder.
++ */
++&eth {
++	status = "okay";
++	local-mac-address = [02 71 00 0e 00 00];
++};
++
++&xhci {
++	status = "disabled";
++};
++&soc {
++	spi@1200 {
++		compatible = "realtek,rtl8198c-spi";
++		reg = <0x1200 0x10>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		/*
++		 * Chip select, length, ready and data layout match the boot
++		 * loader's own accesses; its clock divider is left as it is.
++		 */
++
++		flash@0 {
++			compatible = "mercury,gapm-7100e-nor";
++			reg = <0>;
++			spi-max-frequency = <50000000>;
++			/* root file system and overlay are in slot 2 */
++			mercury,slot2-installed;
++		};
++	};
++};
+diff --git a/target/linux/realtek/files-6.18/drivers/mtd/devices/gapm-nor.c b/target/linux/realtek/files-6.18/drivers/mtd/devices/gapm-nor.c
+new file mode 100644
+index 0000000000..d7fe914db0
+--- /dev/null
++++ b/target/linux/realtek/files-6.18/drivers/mtd/devices/gapm-nor.c
+@@ -0,0 +1,514 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (C) 2026 Dongwon Shin
++ * Written with AI assistance: code by Claude (Anthropic),
++ * an earlier version was reviewed by Codex (OpenAI).
++ *
++ * SPI NOR of the Mercury GAPM-7100E: Macronix, 32 MiB, four-byte addresses
++ * only, shared with the stock firmware.
++ *
++ * A driver of its own instead of spi-nor, to keep a hard limit on writes:
++ * only the second firmware slot can be changed. The boot loader, the factory
++ * settings, the slot selector and the first (stock) slot are read-only here,
++ * whatever user space asks for. Commands that change chip settings (status
++ * register, address mode, reset, chip erase) are never sent.
++ *
++ * Erase and program use the same opcodes as the boot loader: 4 KiB erase
++ * (0x20) and page program (0x02), each with a four-byte address.
++ */
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/jiffies.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mtd/mtd.h>
++#include <linux/mtd/partitions.h>
++#include <linux/mutex.h>
++#include <linux/property.h>
++#include <linux/sched.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/spi/spi.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#define GAPM_READ_ID		0x9f
++#define GAPM_READ_SFDP		0x5a
++#define GAPM_READ_ARRAY		0x03
++#define GAPM_READ_STATUS	0x05
++#define GAPM_WRITE_ENABLE	0x06
++#define GAPM_WRITE_DISABLE	0x04
++#define GAPM_PROGRAM		0x02
++#define GAPM_ERASE_4K		0x20
++
++#define GAPM_SR_BUSY		BIT(0)
++#define GAPM_SR_WEL		BIT(1)
++#define GAPM_SR_PROTECT		GENMASK(5, 2)
++
++#define GAPM_ADDR_MASK		GENMASK(18, 17)
++#define GAPM_4B_ONLY		2
++
++#define GAPM_CHIP_SIZE		SZ_32M
++#define GAPM_SECTOR		SZ_4K
++#define GAPM_PAGE		256
++#define GAPM_RX_SIZE		SZ_4K
++/* The slots start on odd 4 KiB sectors but are whole numbers of 64 KiB. */
++#define GAPM_BLOCK		SZ_64K
++
++#define GAPM_KERNEL2_START	0x331000
++#define GAPM_KERNEL2_SIZE	0x300000
++#define GAPM_ROOTFS2_START	0xd81000
++#define GAPM_ROOTFS2_SIZE	0x750000
++
++static bool slot2_write;
++module_param(slot2_write, bool, 0600);
++MODULE_PARM_DESC(slot2_write, "Allow writes to slot 2, kernel included");
++
++struct gapm_nor;
++
++struct gapm_area {
++	struct gapm_nor *nor;
++	struct mtd_info mtd;
++	struct mtd_partition part;
++	u32 start;
++};
++
++struct gapm_nor {
++	struct spi_device *spi;
++	struct mutex lock;	/* one command sequence at a time */
++	bool installed;		/* running from slot 2, not the installer */
++	bool stopped;		/* no more changes until the next start */
++	u8 *tx;
++	u8 *rx;
++	struct gapm_area chip;
++	struct gapm_area kernel;
++	struct gapm_area rootfs;
++};
++
++/*
++ * The last check before every erase and program command, on the absolute
++ * flash address. The installed system may always change its root file system
++ * slot, which holds the settings. Everything else in slot 2 needs arming: by
++ * the installer, or by sysupgrade while it replaces the system.
++ */
++static bool gapm_may_change(const struct gapm_nor *nor, u32 address, u32 count)
++{
++	if (nor->stopped || !count || count > GAPM_SECTOR)
++		return false;
++	if (!nor->installed && !READ_ONCE(slot2_write))
++		return false;
++	if (address >= GAPM_ROOTFS2_START &&
++	    address - GAPM_ROOTFS2_START <= GAPM_ROOTFS2_SIZE - count)
++		return true;
++	return READ_ONCE(slot2_write) && address >= GAPM_KERNEL2_START &&
++	       address - GAPM_KERNEL2_START <= GAPM_KERNEL2_SIZE - count;
++}
++
++static int gapm_read(struct gapm_nor *nor, u8 cmd, u32 address, size_t count)
++{
++	struct spi_transfer transfers[] = {
++		{ .tx_buf = nor->tx, .len = 5 },
++		{ .rx_buf = nor->rx, .len = count },
++	};
++
++	nor->tx[0] = cmd;
++	switch (cmd) {
++	case GAPM_READ_ID:
++	case GAPM_READ_STATUS:
++		transfers[0].len = 1;
++		break;
++	case GAPM_READ_SFDP:
++		/* SFDP always has a 24-bit address and eight dummy cycles. */
++		put_unaligned_be32(address << 8, nor->tx + 1);
++		break;
++	case GAPM_READ_ARRAY:
++		put_unaligned_be32(address, nor->tx + 1);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (!count || count > GAPM_RX_SIZE)
++		return -EINVAL;
++	return spi_sync_transfer(nor->spi, transfers, ARRAY_SIZE(transfers));
++}
++
++static int gapm_status(struct gapm_nor *nor)
++{
++	int ret = gapm_read(nor, GAPM_READ_STATUS, 0, 1);
++
++	return ret ? ret : nor->rx[0];
++}
++
++static int gapm_wait_idle(struct gapm_nor *nor, unsigned int timeout_ms)
++{
++	unsigned long end = jiffies + msecs_to_jiffies(timeout_ms) + 1;
++	bool late;
++	int status;
++
++	for (;;) {
++		late = time_after(jiffies, end);
++		status = gapm_status(nor);
++		if (status < 0)
++			return status;
++		if (!(status & GAPM_SR_BUSY))
++			return status;
++		if (late)
++			return -ETIMEDOUT;
++		usleep_range(50, 100);
++	}
++}
++
++static int gapm_command(struct gapm_nor *nor, u8 cmd)
++{
++	struct spi_transfer transfer = { .tx_buf = nor->tx, .len = 1 };
++
++	nor->tx[0] = cmd;
++	return spi_sync_transfer(nor->spi, &transfer, 1);
++}
++
++/*
++ * After an error between write enable and the end of a change it is not known
++ * whether the chip still works on it or would accept another one. Refuse all
++ * further changes until the next start, and try to bring the chip to rest.
++ */
++static int gapm_give_up(struct gapm_nor *nor, u32 address, int error)
++{
++	int status;
++
++	nor->stopped = true;
++	status = gapm_wait_idle(nor, 1000);
++	if (status >= 0 && status & GAPM_SR_WEL) {
++		gapm_command(nor, GAPM_WRITE_DISABLE);
++		status = gapm_status(nor);
++	}
++	if (status < 0 || status & (GAPM_SR_BUSY | GAPM_SR_WEL))
++		dev_crit(&nor->spi->dev,
++			 "change at %#x failed (%d), chip NOT at rest (%d): do not restart, cut the power\n",
++			 address, error, status);
++	else
++		dev_crit(&nor->spi->dev,
++			 "change at %#x failed (%d), chip at rest, no more changes until the next start\n",
++			 address, error);
++	return error;
++}
++
++/* Erase one sector (data is NULL) or program within one page, and verify. */
++static int gapm_change(struct gapm_nor *nor, u32 address, const u8 *data,
++		       size_t count)
++{
++	struct spi_transfer transfer = { .tx_buf = nor->tx };
++	int status, ret;
++
++	if (data) {
++		if (!count || count > GAPM_PAGE ||
++		    address % GAPM_PAGE + count > GAPM_PAGE)
++			return -EINVAL;
++	} else {
++		count = GAPM_SECTOR;
++		if (address % GAPM_SECTOR)
++			return -EINVAL;
++	}
++	if (!gapm_may_change(nor, address, count))
++		return -EROFS;
++
++	status = gapm_wait_idle(nor, 1000);
++	if (status < 0)
++		return status;
++	if (status & GAPM_SR_PROTECT)
++		return -EROFS;
++
++	ret = gapm_command(nor, GAPM_WRITE_ENABLE);
++	if (ret)
++		return gapm_give_up(nor, address, ret);
++	status = gapm_status(nor);
++	if (status < 0)
++		return gapm_give_up(nor, address, status);
++	if ((status & (GAPM_SR_BUSY | GAPM_SR_WEL)) != GAPM_SR_WEL)
++		return gapm_give_up(nor, address, -EIO);
++
++	nor->tx[0] = data ? GAPM_PROGRAM : GAPM_ERASE_4K;
++	put_unaligned_be32(address, nor->tx + 1);
++	transfer.len = 5;
++	if (data) {
++		memcpy(nor->tx + 5, data, count);
++		transfer.len += count;
++	}
++	ret = spi_sync_transfer(nor->spi, &transfer, 1);
++	if (ret)
++		return gapm_give_up(nor, address, ret);
++	status = gapm_wait_idle(nor, data ? 20 : 1000);
++	if (status < 0)
++		return gapm_give_up(nor, address, status);
++	if (status & GAPM_SR_WEL)
++		return gapm_give_up(nor, address, -EIO);
++
++	ret = gapm_read(nor, GAPM_READ_ARRAY, address, count);
++	if (ret)
++		return ret;
++	if (data ? memcmp(nor->rx, data, count) :
++		   !!memchr_inv(nor->rx, 0xff, count)) {
++		dev_err_ratelimited(&nor->spi->dev, "%s at %#x failed\n",
++				    data ? "program" : "erase", address);
++		return -EIO;
++	}
++	return 0;
++}
++
++static struct gapm_area *gapm_area(struct mtd_info *mtd)
++{
++	return container_of(mtd, struct gapm_area, mtd);
++}
++
++static bool gapm_inside(const struct mtd_info *mtd, u64 from, u64 length)
++{
++	return from <= mtd->size && length <= mtd->size - from;
++}
++
++static int gapm_mtd_read(struct mtd_info *mtd, loff_t from, size_t length,
++			 size_t *retlen, u8 *buffer)
++{
++	struct gapm_area *area = gapm_area(mtd);
++	struct gapm_nor *nor = area->nor;
++	size_t chunk;
++	int ret = 0;
++
++	*retlen = 0;
++	if (!gapm_inside(mtd, from, length))
++		return -EINVAL;
++
++	while (*retlen < length) {
++		chunk = min_t(size_t, GAPM_RX_SIZE, length - *retlen);
++		mutex_lock(&nor->lock);
++		ret = gapm_read(nor, GAPM_READ_ARRAY,
++				area->start + (u32)from + *retlen, chunk);
++		if (!ret)
++			memcpy(buffer + *retlen, nor->rx, chunk);
++		mutex_unlock(&nor->lock);
++		if (ret)
++			break;
++		*retlen += chunk;
++	}
++	return ret;
++}
++
++static int gapm_mtd_write(struct mtd_info *mtd, loff_t to, size_t length,
++			  size_t *retlen, const u8 *buffer)
++{
++	struct gapm_area *area = gapm_area(mtd);
++	struct gapm_nor *nor = area->nor;
++	size_t chunk;
++	u32 address;
++	int ret = 0;
++
++	*retlen = 0;
++	if (!gapm_inside(mtd, to, length))
++		return -EINVAL;
++
++	while (*retlen < length) {
++		address = area->start + (u32)to + *retlen;
++		chunk = min_t(size_t, GAPM_PAGE - address % GAPM_PAGE,
++			      length - *retlen);
++		mutex_lock(&nor->lock);
++		ret = gapm_change(nor, address, buffer + *retlen, chunk);
++		mutex_unlock(&nor->lock);
++		if (ret)
++			break;
++		*retlen += chunk;
++		cond_resched();
++	}
++	return ret;
++}
++
++static int gapm_mtd_erase(struct mtd_info *mtd, struct erase_info *instr)
++{
++	struct gapm_area *area = gapm_area(mtd);
++	struct gapm_nor *nor = area->nor;
++	u64 done;
++	int ret;
++
++	if (!gapm_inside(mtd, instr->addr, instr->len) ||
++	    instr->addr % GAPM_BLOCK || instr->len % GAPM_BLOCK)
++		return -EINVAL;
++
++	for (done = 0; done < instr->len; done += GAPM_SECTOR) {
++		mutex_lock(&nor->lock);
++		ret = gapm_change(nor, area->start + (u32)(instr->addr + done),
++				  NULL, 0);
++		mutex_unlock(&nor->lock);
++		if (ret) {
++			instr->fail_addr = instr->addr + done;
++			return ret;
++		}
++		cond_resched();
++	}
++	return 0;
++}
++
++static int gapm_check_part(struct gapm_nor *nor)
++{
++	u32 bfpt;
++	int ret;
++
++	ret = gapm_wait_idle(nor, 1000);
++	if (ret < 0)
++		return ret;
++
++	ret = gapm_read(nor, GAPM_READ_ID, 0, 3);
++	if (ret)
++		return ret;
++	if (memcmp(nor->rx, (const u8[]){ 0xc2, 0x20, 0x19 }, 3))
++		return -ENODEV;
++
++	ret = gapm_read(nor, GAPM_READ_SFDP, 0, 16);
++	if (ret)
++		return ret;
++	/* The first parameter table is the JESD216 basic flash table. */
++	if (memcmp(nor->rx, "SFDP", 4) || nor->rx[5] != 1 ||
++	    nor->rx[8] != 0 || nor->rx[10] != 1 || nor->rx[11] < 2 ||
++	    nor->rx[15] != 0xff)
++		return -ENODEV;
++	bfpt = get_unaligned_le24(nor->rx + 12);
++	if (bfpt < 16 || bfpt > 0xfffff8)
++		return -ENODEV;
++
++	ret = gapm_read(nor, GAPM_READ_SFDP, bfpt, 8);
++	if (ret)
++		return ret;
++	if (FIELD_GET(GAPM_ADDR_MASK, get_unaligned_le32(nor->rx)) != GAPM_4B_ONLY ||
++	    get_unaligned_le32(nor->rx + 4) != GAPM_CHIP_SIZE * 8 - 1)
++		return -ENODEV;
++
++	return 0;
++}
++
++static int gapm_register(struct gapm_nor *nor, struct gapm_area *area,
++			 const char *name, u32 start, u32 size, bool writeable)
++{
++	static const char * const no_parsers[] = { NULL };
++	struct mtd_info *mtd = &area->mtd;
++
++	area->nor = nor;
++	area->start = start;
++	mtd->name = name;
++	mtd->type = MTD_NORFLASH;
++	mtd->size = size;
++	mtd->writesize = 1;
++	mtd->writebufsize = GAPM_PAGE;
++	mtd->dev.parent = &nor->spi->dev;
++	mtd->_read = gapm_mtd_read;
++	mtd->erasesize = GAPM_BLOCK;
++	if (writeable) {
++		mtd->flags = MTD_CAP_NORFLASH;
++		mtd->_write = gapm_mtd_write;
++		mtd->_erase = gapm_mtd_erase;
++	} else {
++		mtd->flags = MTD_NO_ERASE;
++	}
++
++	/*
++	 * One partition over the whole area: the kernel looks for the end of
++	 * the root file system in partitions only. No device tree node, so
++	 * that nothing else can add partitions.
++	 */
++	area->part.name = name;
++	area->part.size = size;
++	return mtd_device_parse_register(mtd, no_parsers, NULL, &area->part, 1);
++}
++
++static int gapm_nor_probe(struct spi_device *spi)
++{
++	struct gapm_nor *nor;
++	int ret;
++
++	if (spi_get_chipselect(spi, 0) != 0 || spi->mode)
++		return -ENODEV;
++
++	nor = devm_kzalloc(&spi->dev, sizeof(*nor), GFP_KERNEL);
++	if (!nor)
++		return -ENOMEM;
++	/* Independent aligned buffers for the controller's u32 PIO path. */
++	nor->tx = devm_kmalloc(&spi->dev, 5 + GAPM_PAGE, GFP_KERNEL);
++	nor->rx = devm_kmalloc(&spi->dev, GAPM_RX_SIZE, GFP_KERNEL);
++	if (!nor->tx || !nor->rx)
++		return -ENOMEM;
++
++	nor->spi = spi;
++	mutex_init(&nor->lock);
++	nor->installed = device_property_read_bool(&spi->dev,
++						   "mercury,slot2-installed");
++	ret = gapm_check_part(nor);
++	if (ret)
++		return dev_err_probe(&spi->dev, ret, "expected 32 MiB four-byte NOR\n");
++	spi_set_drvdata(spi, nor);
++
++	ret = gapm_register(nor, &nor->chip, "stock-flash", 0, GAPM_CHIP_SIZE,
++			    false);
++	if (ret)
++		return ret;
++	/*
++	 * The installer must not name its area "rootfs": the kernel would
++	 * split it and OpenWrt would format the rest as its overlay.
++	 */
++	ret = gapm_register(nor, &nor->kernel,
++			    nor->installed ? "kernel" : "slot2-kernel",
++			    GAPM_KERNEL2_START, GAPM_KERNEL2_SIZE, true);
++	if (ret)
++		goto drop_chip;
++	ret = gapm_register(nor, &nor->rootfs,
++			    nor->installed ? "rootfs" : "slot2-rootfs",
++			    GAPM_ROOTFS2_START, GAPM_ROOTFS2_SIZE, true);
++	if (ret)
++		goto drop_kernel;
++
++	dev_info(&spi->dev, "slot 2 %s\n", nor->installed ?
++		 "installed, kernel locked until armed" :
++		 "installer, writes locked until armed");
++	return 0;
++
++drop_kernel:
++	WARN_ON(mtd_device_unregister(&nor->kernel.mtd));
++drop_chip:
++	WARN_ON(mtd_device_unregister(&nor->chip.mtd));
++	return ret;
++}
++
++/* Let a running erase or program finish before the reset, then refuse more. */
++static void gapm_nor_shutdown(struct spi_device *spi)
++{
++	struct gapm_nor *nor = spi_get_drvdata(spi);
++
++	int status;
++
++	mutex_lock(&nor->lock);
++	nor->stopped = true;
++	status = gapm_wait_idle(nor, 1000);
++	if (status < 0 || status & GAPM_SR_WEL)
++		dev_crit(&spi->dev, "chip not at rest before the restart (%d)\n",
++			 status);
++	mutex_unlock(&nor->lock);
++}
++
++static const struct of_device_id gapm_nor_of_match[] = {
++	{ .compatible = "mercury,gapm-7100e-nor" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gapm_nor_of_match);
++
++static const struct spi_device_id gapm_nor_ids[] = {
++	{ "gapm-7100e-nor" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, gapm_nor_ids);
++
++static struct spi_driver gapm_nor_driver = {
++	.driver = {
++		.name = "gapm-nor",
++		.of_match_table = gapm_nor_of_match,
++		.suppress_bind_attrs = true,
++	},
++	.id_table = gapm_nor_ids,
++	.probe = gapm_nor_probe,
++	.shutdown = gapm_nor_shutdown,
++};
++builtin_driver(gapm_nor_driver, spi_register_driver);
+diff --git a/target/linux/realtek/files-6.18/drivers/pci/controller/pcie-realtek.c b/target/linux/realtek/files-6.18/drivers/pci/controller/pcie-realtek.c
+index 7e6bdb9c70..243922c8ed 100644
+--- a/target/linux/realtek/files-6.18/drivers/pci/controller/pcie-realtek.c
++++ b/target/linux/realtek/files-6.18/drivers/pci/controller/pcie-realtek.c
+@@ -60,7 +60,8 @@
+ 
+ #define RTPCIE_LINK_POLL_MS		10
+ #define RTPCIE_LINK_POLL_TRIES		100
+-#define RTPCIE_LINK_RETRIES		5
++#define RTPCIE_LINK_RETRIES		2
++#define RTPCIE_INIT_RETRIES		4
+ 
+ /**
+  * struct rtpcie_soc_data - per-SoC properties
+@@ -336,7 +337,7 @@ static void rtpcie_rtl8198c_perst(struct rtpcie_ctrl *pcie)
+ 			   RTL8198C_PCIE1_PERST, RTL8198C_PCIE1_PERST);
+ }
+ 
+-static int rtpcie_hw_init_rtl8198c(struct rtpcie_ctrl *pcie)
++static int rtpcie_try_init_rtl8198c(struct rtpcie_ctrl *pcie)
+ {
+ 	struct regmap *sys = pcie->sys_map;
+ 	unsigned int phy_rst, clk_port;
+@@ -377,11 +378,18 @@ static int rtpcie_hw_init_rtl8198c(struct rtpcie_ctrl *pcie)
+ 		msleep(1000);
+ 
+ 		link_up = rtpcie_link_up(pcie);
++
++		/*
++		 * The PHY core counts users: without this the next
++		 * phy_power_on() would not touch the hardware.
++		 */
++		if (!link_up)
++			phy_power_off(pcie->phy);
+ 	}
+ 
+ 	if (!link_up) {
+-		dev_err(pcie->dev, "PCIe port %u: link up timed out\n",
+-			pcie->port);
++		dev_warn(pcie->dev, "PCIe port %u: link up timed out\n",
++			 pcie->port);
+ 		phy_exit(pcie->phy);
+ 		return -ENODEV;
+ 	}
+@@ -392,6 +400,24 @@ static int rtpcie_hw_init_rtl8198c(struct rtpcie_ctrl *pcie)
+ 	return 0;
+ }
+ 
++/*
++ * On the GAPM-7100E the 5 GHz port once stayed down through all PERST#
++ * retries, while a complete new setup including the PHY brought it up. So
++ * repeat the whole sequence, not only the reset of the endpoint.
++ */
++static int rtpcie_hw_init_rtl8198c(struct rtpcie_ctrl *pcie)
++{
++	int ret, i;
++
++	for (i = 0; i < RTPCIE_INIT_RETRIES; i++) {
++		ret = rtpcie_try_init_rtl8198c(pcie);
++		if (ret != -ENODEV)
++			break;
++	}
++
++	return ret;
++}
++
+ static int rtpcie_hw_init(struct rtpcie_ctrl *pcie)
+ {
+ 	u16 devctl;
+diff --git a/target/linux/realtek/image/Makefile b/target/linux/realtek/image/Makefile
+index 5200cf5948..480a67fe21 100644
+--- a/target/linux/realtek/image/Makefile
++++ b/target/linux/realtek/image/Makefile
+@@ -43,16 +43,25 @@ DEVICE_VARS += \
+ 	LINKSYS_HEADER \
+ 	ZYNFW_BOARD \
+ 	ZYNFW_ALIGN \
+-	ZYXEL_VERS
++	ZYXEL_VERS \
++	RTL8198C_MEMSIZE
+ 
+ define Build/rt-compress
+ 	$(STAGING_DIR_HOST)/bin/xz -9 --format=lzma --stdout "$@" > "$@.new"
+ 	mv "$@.new" "$@"
+ endef
+ 
++# Same LZMA1 container, literal coding tuned for 4-byte MIPS instructions.
++# The rt-loader decoder takes lc/lp/pb from the stream header.
++define Build/rt-compress-mips32
++	$(STAGING_DIR_HOST)/bin/xz --format=lzma \
++		--lzma1=preset=9e,lc=2,lp=2,pb=2 --stdout "$@" > "$@.new"
++	mv "$@.new" "$@"
++endef
++
+ define Build/rt-loader-rtl8198c
+ 	$(MAKE) all clean -C rt-loader CROSS_COMPILE="$(TARGET_CROSS)" \
+-		CFLAGS_EXTRA="-DCONFIG_CACHELINE_SIZE=32 -DRTL8198C_MEMORY_SIZE=268435456" \
++		CFLAGS_EXTRA="-DCONFIG_CACHELINE_SIZE=32 -DRTL8198C_MEMORY_SIZE=$(or $(RTL8198C_MEMSIZE),268435456)" \
+ 		KERNEL_ADDR=$(LOADADDR) \
+ 		KERNEL_IMG_IN="$@" KERNEL_IMG_OUT="$@.new" BUILD_DIR="$@.build"
+ 	mv "$@.new" "$@"
+diff --git a/target/linux/realtek/image/gapm-7100e-pack.py b/target/linux/realtek/image/gapm-7100e-pack.py
+new file mode 100644
+index 0000000000..13fa7be80b
+--- /dev/null
++++ b/target/linux/realtek/image/gapm-7100e-pack.py
+@@ -0,0 +1,119 @@
++#!/usr/bin/env python3
++# Copyright (C) 2026 Dongwon Shin
++# Written with AI assistance: code by Claude (Anthropic),
++# an earlier version was reviewed by Codex (OpenAI).
++"""Package an OpenWrt kernel and SquashFS in the GAPM-7100E stock slot format.
++
++Offline only: reads two files, writes two new files and a manifest.
++usage: pack.py KERNEL.bin ROOT.squashfs OUTDIR
++       pack.py --sysupgrade KERNEL.bin ROOT.squashfs OUT.tar
++
++Kernel slot:  16-byte header "cr6c", start, burn, length (all big endian),
++              then the body. The body ends with a 16-bit word that makes the
++              sum of its big-endian 16-bit words zero.
++Rootfs slot:  the SquashFS, with a big-endian length at offset 8 (the
++              creation time field, which Linux does not need). The loader
++              sums length + 642 bytes and wants zero.
++
++OpenWrt puts its overlay at the first erase block after the SquashFS data.
++The flash driver shows slot 2 in 64 KiB blocks counted from the slot start.
++The checksummed extent therefore ends exactly on that boundary, so that no
++later write to the overlay can change what the loader sums.
++"""
++import hashlib
++import io
++import json
++import os
++import struct
++import sys
++import tarfile
++
++START, BURN = 0x81000000, 0x31000
++KERNEL_SLOT, ROOTFS_SLOT, ERASE = 0x300000, 0x750000, 0x10000
++EXTRA = 642
++MIN_OVERLAY = 1 << 20
++
++
++def sum16(data):
++    assert len(data) % 2 == 0
++    return sum(struct.unpack(">%dH" % (len(data) // 2), data)) & 0xffff
++
++
++def close16(data):
++    """Append the word that brings the sum to zero."""
++    return data + struct.pack(">H", -sum16(data) & 0xffff)
++
++
++def pack_kernel(raw):
++    body = close16(raw + b"\0" * (len(raw) % 2))
++    image = b"cr6c" + struct.pack(">III", START, BURN, len(body)) + body
++    if len(image) > KERNEL_SLOT:
++        raise SystemExit("kernel is %d bytes too large" % (len(image) - KERNEL_SLOT))
++    return image
++
++
++def pack_rootfs(raw):
++    if raw[:4] != b"hsqs":
++        raise SystemExit("not a little-endian SquashFS")
++    used = struct.unpack_from("<Q", raw, 40)[0]
++    if not 96 <= used <= len(raw):
++        raise SystemExit("bad SquashFS size field")
++    end = -(-used // ERASE) * ERASE
++    if end - used < 2:
++        raise SystemExit("no room for the checksum before the overlay; change the image size")
++    if end + MIN_OVERLAY > ROOTFS_SLOT:
++        raise SystemExit("less than 1 MiB left for the overlay")
++    data = bytearray(raw[:used]) + b"\0" * (end - 2 - used)
++    struct.pack_into(">I", data, 8, end - EXTRA)
++    return close16(bytes(data))
++
++
++def write_tar(path, kernel, rootfs):
++    """The parts and their checksums, for sysupgrade on the router."""
++    control = "BOARD=mercury_gapm-7100e\nFORMAT=1\n"
++    for name, data in (("KERNEL", kernel), ("ROOTFS", rootfs)):
++        control += "%s_SIZE=%d\n%s_SHA256=%s\n" % (
++            name, len(data), name, hashlib.sha256(data).hexdigest())
++    with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as tar:
++        for name, data in (("CONTROL", control.encode()), ("kernel", kernel),
++                           ("rootfs", rootfs)):
++            info = tarfile.TarInfo("sysupgrade-mercury_gapm-7100e/" + name)
++            info.size, info.mode = len(data), 0o644
++            info.mtime = int(os.environ.get("SOURCE_DATE_EPOCH", 0))
++            tar.addfile(info, io.BytesIO(data))
++
++
++def main():
++    args = sys.argv[1:]
++    sysupgrade = args[:1] == ["--sysupgrade"]
++    if sysupgrade:
++        del args[0]
++    if len(args) != 3:
++        raise SystemExit(__doc__)
++    kernel = pack_kernel(open(args[0], "rb").read())
++    rootfs = pack_rootfs(open(args[1], "rb").read())
++    # Check again the way the loader does, from the finished bytes.
++    length = struct.unpack_from(">I", kernel, 12)[0]
++    assert len(kernel) == 16 + length and sum16(kernel[16:]) == 0
++    assert struct.unpack_from(">I", rootfs, 8)[0] + EXTRA == len(rootfs)
++    assert sum16(rootfs) == 0 and len(rootfs) % ERASE == 0
++    if sysupgrade:
++        write_tar(args[2], kernel, rootfs)
++        return
++    out = args[2]
++    os.mkdir(out)
++    manifest = {"format": "gapm-7100e-stock-slot-offline-v1",
++                "board": "mercury,gapm-7100e", "slot": "FS2"}
++    for name, data in (("kernel", kernel), ("rootfs", rootfs)):
++        with open(os.path.join(out, name + ".bin"), "xb") as f:
++            f.write(data)
++        manifest[name] = {"file": name + ".bin", "size": len(data),
++                          "sha256": hashlib.sha256(data).hexdigest()}
++        print("%s %d %s" % (name, len(data), manifest[name]["sha256"]))
++    with open(os.path.join(out, "manifest.json"), "x") as f:
++        json.dump(manifest, f, indent=1)
++    print("overlay %d KiB" % ((ROOTFS_SLOT - len(rootfs)) // 1024))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/target/linux/realtek/image/rtl8198c.mk b/target/linux/realtek/image/rtl8198c.mk
+index d16fff9ebb..a3d56df962 100644
+--- a/target/linux/realtek/image/rtl8198c.mk
++++ b/target/linux/realtek/image/rtl8198c.mk
+@@ -18,3 +18,38 @@ define Device/askey_ap5100w
+ endef
+ 
+ TARGET_DEVICES += askey_ap5100w
++
++# RAM-only test draft: initramfs image, no flash images and no cvimg header.
++define Device/mercury_gapm-7100e-common
++  LOADADDR := 0x80100000
++  SOC := rtl8198c
++  DEVICE_VENDOR := Mercury
++  DEVICE_MODEL := GAPM-7100E
++  RTL8198C_MEMSIZE := 134217728
++  DEVICE_PACKAGES := kmod-rtw88-8814ae kmod-rtl8192ee iw wpad-basic-mbedtls dnsmasq luci
++  KERNEL := kernel-bin | append-dtb | rt-compress-mips32 | rt-loader-rtl8198c
++  IMAGES :=
++endef
++
++define Build/gapm-7100e-slot2
++	python3 $(TOPDIR)/target/linux/realtek/image/gapm-7100e-pack.py \
++		--sysupgrade $(IMAGE_KERNEL) $(IMAGE_ROOTFS) $@
++endef
++
++# For flash slot 2. No RAM image on purpose: started
++# from RAM it would format the free part of slot 2 as its overlay.
++define Device/mercury_gapm-7100e
++  $(Device/mercury_gapm-7100e-common)
++  KERNEL_INSTALL := 1
++  KERNEL_INITRAMFS :=
++  IMAGES := sysupgrade.tar
++  IMAGE/sysupgrade.tar := gapm-7100e-slot2 | append-metadata
++endef
++TARGET_DEVICES += mercury_gapm-7100e
++
++define Device/mercury_gapm-7100e-installer
++  $(Device/mercury_gapm-7100e-common)
++  DEVICE_VARIANT := RAM installer
++  KERNEL_INITRAMFS := kernel-bin | append-dtb | rt-compress-mips32 | rt-loader-rtl8198c
++endef
++TARGET_DEVICES += mercury_gapm-7100e-installer
+diff --git a/target/linux/realtek/patches-6.18/351-gapm-7100e-spi-nor.patch b/target/linux/realtek/patches-6.18/351-gapm-7100e-spi-nor.patch
+new file mode 100644
+index 0000000000..ffcc69485c
+--- /dev/null
++++ b/target/linux/realtek/patches-6.18/351-gapm-7100e-spi-nor.patch
+@@ -0,0 +1,155 @@
++Subject: [PATCH] spi: realtek-rtl: flash access on the GAPM-7100E
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++Reviewed with: Codex / ChatGPT (OpenAI)
++
++diff --git a/drivers/spi/spi-realtek-rtl.c b/drivers/spi/spi-realtek-rtl.c
++index 24a3ac2..ebb0079 100644
++--- a/drivers/spi/spi-realtek-rtl.c
+++++ b/drivers/spi/spi-realtek-rtl.c
++@@ -1,5 +1,6 @@
++ // SPDX-License-Identifier: GPL-2.0-only
++ 
+++#include <linux/iopoll.h>
++ #include <linux/module.h>
++ #include <linux/platform_device.h>
++ #include <linux/mod_devicetable.h>
++@@ -70,35 +71,35 @@ static void set_size(struct rtspi *rtspi, int size)
++ 	__raw_writel(value, REG(RTL_SPI_SFCSR));
++ }
++ 
++-static inline void wait_ready(struct rtspi *rtspi)
+++static int wait_ready(struct rtspi *rtspi)
++ {
++-	while (!(__raw_readl(REG(RTL_SPI_SFCSR)) & RTL_SPI_SFCSR_RDY))
++-		cpu_relax();
+++	u32 value;
+++
+++	return read_poll_timeout_atomic(__raw_readl, value,
+++					value & RTL_SPI_SFCSR_RDY,
+++					1, 10000, false, REG(RTL_SPI_SFCSR));
++ }
+++
++ static void send4(struct rtspi *rtspi, const u32 *buf)
++ {
++-	wait_ready(rtspi);
++ 	set_size(rtspi, 4);
++ 	__raw_writel(*buf, REG(RTL_SPI_SFDR));
++ }
++ 
++ static void send1(struct rtspi *rtspi, const u8 *buf)
++ {
++-	wait_ready(rtspi);
++ 	set_size(rtspi, 1);
++-	__raw_writel(buf[0] << 24, REG(RTL_SPI_SFDR));
+++	__raw_writel((u32)buf[0] << 24, REG(RTL_SPI_SFDR));
++ }
++ 
++ static void rcv4(struct rtspi *rtspi, u32 *buf)
++ {
++-	wait_ready(rtspi);
++ 	set_size(rtspi, 4);
++ 	*buf = __raw_readl(REG(RTL_SPI_SFDR));
++ }
++ 
++ static void rcv1(struct rtspi *rtspi, u8 *buf)
++ {
++-	wait_ready(rtspi);
++ 	set_size(rtspi, 1);
++ 	*buf = __raw_readl(REG(RTL_SPI_SFDR)) >> 24;
++ }
++@@ -109,37 +110,47 @@ static int transfer_one(struct spi_controller *ctrl, struct spi_device *spi,
++ 	struct rtspi *rtspi = spi_controller_get_devdata(ctrl);
++ 	void *rx_buf;
++ 	const void *tx_buf;
++-	int cnt;
+++	int cnt, ret;
++ 
++ 	tx_buf = xfer->tx_buf;
++ 	rx_buf = xfer->rx_buf;
++ 	cnt = xfer->len;
++ 	if (tx_buf) {
++ 		while (cnt >= 4) {
+++			ret = wait_ready(rtspi);
+++			if (ret)
+++				return ret;
++ 			send4(rtspi, tx_buf);
++ 			tx_buf += 4;
++ 			cnt -= 4;
++ 		}
++ 		while (cnt) {
+++			ret = wait_ready(rtspi);
+++			if (ret)
+++				return ret;
++ 			send1(rtspi, tx_buf);
++ 			tx_buf++;
++ 			cnt--;
++ 		}
++ 	} else if (rx_buf) {
++ 		while (cnt >= 4) {
+++			ret = wait_ready(rtspi);
+++			if (ret)
+++				return ret;
++ 			rcv4(rtspi, rx_buf);
++ 			rx_buf += 4;
++ 			cnt -= 4;
++ 		}
++ 		while (cnt) {
+++			ret = wait_ready(rtspi);
+++			if (ret)
+++				return ret;
++ 			rcv1(rtspi, rx_buf);
++ 			rx_buf++;
++ 			cnt--;
++ 		}
++ 	}
++ 
++-	spi_finalize_current_transfer(ctrl);
++-
++ 	return 0;
++ }
++ 
++@@ -197,6 +208,7 @@ static int realtek_rtl_spi_probe(struct platform_device *pdev)
++ 
++ 
++ static const struct of_device_id realtek_rtl_spi_of_ids[] = {
+++	{ .compatible = "realtek,rtl8198c-spi" },
++ 	{ .compatible = "realtek,rtl8380-spi" },
++ 	{ .compatible = "realtek,rtl8382-spi" },
++ 	{ .compatible = "realtek,rtl8391-spi" },
++@@ -211,6 +223,7 @@ static struct platform_driver realtek_rtl_spi_driver = {
++ 	.driver = {
++ 		.name = "realtek-rtl-spi",
++ 		.of_match_table = realtek_rtl_spi_of_ids,
+++		.suppress_bind_attrs = IS_ENABLED(CONFIG_MTD_GAPM_NOR),
++ 	},
++ };
++ 
++--- a/drivers/mtd/devices/Kconfig
+++++ b/drivers/mtd/devices/Kconfig
++@@ -3,6 +3,14 @@ menu "Self-contained MTD device drivers"
++ 	depends on MTD!=n
++ 	depends on HAS_IOMEM
++ 
+++config MTD_GAPM_NOR
+++	bool "GAPM-7100E SPI NOR, second firmware slot only"
+++	depends on MACH_REALTEK_RTL && SPI_MASTER && OF
+++	help
+++	  Four-byte Macronix flash of the Mercury GAPM-7100E. Only the
+++	  second firmware slot can be erased or programmed; the boot
+++	  loader, the settings and the stock slot are read-only.
+++
++ config MTD_PMC551
++ 	tristate "Ramix PMC551 PCI Mezzanine RAM card support"
++ 	depends on PCI
++--- a/drivers/mtd/devices/Makefile
+++++ b/drivers/mtd/devices/Makefile
++@@ -3,6 +3,7 @@
++ # linux/drivers/mtd/devices/Makefile
++ #
++ 
+++obj-$(CONFIG_MTD_GAPM_NOR)	+= gapm-nor.o
++ obj-$(CONFIG_MTD_DOCG3)		+= docg3.o
++ obj-$(CONFIG_MTD_SLRAM)		+= slram.o
++ obj-$(CONFIG_MTD_PHRAM)		+= phram.o
+diff --git a/target/linux/realtek/patches-6.18/352-gapm-7100e-spi-ready-clock.patch b/target/linux/realtek/patches-6.18/352-gapm-7100e-spi-ready-clock.patch
+new file mode 100644
+index 0000000000..0bcd42b4c2
+--- /dev/null
++++ b/target/linux/realtek/patches-6.18/352-gapm-7100e-spi-ready-clock.patch
+@@ -0,0 +1,146 @@
++Subject: [PATCH] spi: realtek-rtl: finish transfers before chip select changes
++
++The driver returned right after the last access to the data register, and the
++SPI core raised chip select at once. The boot loader of this chip waits for
++the ready bit before every change of chip select; do the same. If the
++controller does not become ready, report an error and never write to it again
++until the next reset, so that chip select keeps its level.
++
++Also set a clock the flash of the GAPM-7100E allows, instead of the 65 MHz
++its boot loader leaves.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++Reviewed with: Codex / ChatGPT (OpenAI)
++
++---
++--- a/drivers/spi/spi-realtek-rtl.c
+++++ b/drivers/spi/spi-realtek-rtl.c
++@@ -2,16 +2,20 @@
++ 
++ #include <linux/iopoll.h>
++ #include <linux/module.h>
+++#include <linux/of.h>
++ #include <linux/platform_device.h>
++ #include <linux/mod_devicetable.h>
++ #include <linux/spi/spi.h>
++ 
++ struct rtspi {
++ 	void __iomem *base;
+++	bool stuck;
++ };
++ 
++ /* SPI Flash Configuration Register */
++ #define RTL_SPI_SFCR			0x00
+++#define RTL_SPI_SFCR_CLK_MASK		(0x07u << 29)
+++#define RTL_SPI_SFCR_CLK_DIV(d)		((u32)((d) / 2 - 1) << 29)
++ #define RTL_SPI_SFCR_RBO		BIT(28)
++ #define RTL_SPI_SFCR_WBO		BIT(27)
++ 
++@@ -30,6 +34,27 @@
++ #define REG(x)		(rtspi->base + x)
++ 
++ 
+++/*
+++ * A controller that does not become ready is never written to again, not even
+++ * if it recovers later: chip select keeps its level, so that the flash cannot
+++ * take an unfinished frame for a command. Only a reset of the chip ends this.
+++ */
+++static int wait_ready(struct rtspi *rtspi)
+++{
+++	u32 value;
+++
+++	if (rtspi->stuck)
+++		return -EIO;
+++	if (read_poll_timeout_atomic(__raw_readl, value,
+++				     value & RTL_SPI_SFCSR_RDY,
+++				     1, 10000, false, REG(RTL_SPI_SFCSR))) {
+++		rtspi->stuck = true;
+++		pr_crit("spi-realtek-rtl: controller stuck, not used again until power off\n");
+++		return -ETIMEDOUT;
+++	}
+++	return 0;
+++}
+++
++ static void rt_set_cs(struct spi_device *spi, bool level)
++ {
++ 	struct rtspi *rtspi = spi_controller_get_devdata(spi->controller);
++@@ -47,6 +72,10 @@
++ 		return;
++ 	}
++ 
+++	/* The last byte may still be on the wires, as in the boot loader. */
+++	if (wait_ready(rtspi))
+++		return;
+++
++ 	value = __raw_readl(REG(RTL_SPI_SFCSR));
++ 
++ 	/* CSBx is active low */
++@@ -71,15 +100,6 @@
++ 	__raw_writel(value, REG(RTL_SPI_SFCSR));
++ }
++ 
++-static int wait_ready(struct rtspi *rtspi)
++-{
++-	u32 value;
++-
++-	return read_poll_timeout_atomic(__raw_readl, value,
++-					value & RTL_SPI_SFCSR_RDY,
++-					1, 10000, false, REG(RTL_SPI_SFCSR));
++-}
++-
++ static void send4(struct rtspi *rtspi, const u32 *buf)
++ {
++ 	set_size(rtspi, 4);
++@@ -151,22 +171,38 @@
++ 		}
++ 	}
++ 
++-	return 0;
+++	/* Report a transfer that does not end, before chip select goes up. */
+++	return wait_ready(rtspi);
++ }
++ 
++-static void init_hw(struct rtspi *rtspi)
+++static int init_hw(struct rtspi *rtspi)
++ {
++ 	u32 value;
+++	int ret;
+++
+++	ret = wait_ready(rtspi);
+++	if (ret)
+++		return ret;
++ 
++ 	/* Turn on big-endian byte ordering */
++ 	value = __raw_readl(REG(RTL_SPI_SFCR));
++ 	value |= RTL_SPI_SFCR_RBO | RTL_SPI_SFCR_WBO;
+++	/*
+++	 * The boot loader of the GAPM-7100E leaves 390 / 6 = 65 MHz, but the
+++	 * flash allows 50 MHz for the plain read command. Use 39 MHz.
+++	 */
+++	if (of_machine_is_compatible("mercury,gapm-7100e")) {
+++		value &= ~RTL_SPI_SFCR_CLK_MASK;
+++		value |= RTL_SPI_SFCR_CLK_DIV(10);
+++	}
++ 	__raw_writel(value, REG(RTL_SPI_SFCR));
++ 
++ 	/* CHIP_SEL is only used in MMIO mode; CSB0/CSB1 are active low. */
++ 	value = 0;
++ 	value |= RTL_SPI_SFCSR_CSB0 | RTL_SPI_SFCSR_CSB1;
++ 	__raw_writel(value, REG(RTL_SPI_SFCSR));
+++
+++	return 0;
++ }
++ 
++ static int realtek_rtl_spi_probe(struct platform_device *pdev)
++@@ -189,7 +225,9 @@
++ 		return -ENOMEM;
++ 	}
++ 
++-	init_hw(rtspi);
+++	err = init_hw(rtspi);
+++	if (err)
+++		return err;
++ 
++ 	ctrl->dev.of_node = pdev->dev.of_node;
++ 	ctrl->flags = SPI_CONTROLLER_HALF_DUPLEX;
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/90-test-link b/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/90-test-link
+index fd6e35aa82..7e473d4506 100755
+--- a/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/90-test-link
++++ b/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/90-test-link
+@@ -1,5 +1,7 @@
+ #!/bin/sh
+ 
++[ "$(cat /tmp/sysinfo/board_name)" = "mercury,gapm-7100e" ] && exit 0
++
+ uci set network.lan=interface
+ # Both jacks are members of br-lan by default; the test address lives on
+ # the bridge so either cable works.
+diff --git a/target/linux/realtek/rtl8198c/config-6.18 b/target/linux/realtek/rtl8198c/config-6.18
+index cc2c75be0d..b78c56139b 100644
+--- a/target/linux/realtek/rtl8198c/config-6.18
++++ b/target/linux/realtek/rtl8198c/config-6.18
+@@ -5,10 +5,13 @@ CONFIG_ARCH_KEEP_MEMBLOCK=y
+ CONFIG_ARCH_MMAP_RND_BITS_MAX=15
+ CONFIG_ARCH_MMAP_RND_COMPAT_BITS_MAX=15
+ CONFIG_ARCH_SUSPEND_POSSIBLE=y
+-CONFIG_BLK_DEV_RAM=y
++# CONFIG_BLK_DEV_RAM is not set
+ CONFIG_BLK_DEV_RAM_COUNT=16
+ CONFIG_BLK_DEV_RAM_SIZE=4096
+ CONFIG_BOARD_SCACHE=y
++# CONFIG_BPF_JIT is not set
++# CONFIG_BPF_JIT_DEFAULT_ON is not set
++# CONFIG_BPF_SYSCALL is not set
+ CONFIG_CEVT_R4K=y
+ CONFIG_CLKSRC_MIPS_GIC=y
+ CONFIG_CLOCKSOURCE_WATCHDOG=y
+@@ -51,6 +54,7 @@ CONFIG_DMA_NONCOHERENT=y
+ CONFIG_DTC=y
+ CONFIG_EARLY_PRINTK=y
+ CONFIG_EARLY_PRINTK_8250=y
++# CONFIG_EFI_PARTITION is not set
+ CONFIG_EXCLUSIVE_SYSTEM_RAM=y
+ CONFIG_FIXED_PHY=y
+ CONFIG_FS_IOMAP=y
+@@ -84,8 +88,8 @@ CONFIG_GENERIC_TIME_VSYSCALL=y
+ CONFIG_GPIOLIB_IRQCHIP=y
+ CONFIG_GPIO_CDEV=y
+ CONFIG_GPIO_GENERIC=y
+-CONFIG_GPIO_PCA953X=y
+-CONFIG_GPIO_PCA953X_IRQ=y
++# CONFIG_GPIO_PCA953X is not set
++# CONFIG_GPIO_PCA953X_IRQ is not set
+ CONFIG_GPIO_REALTEK_OTTO=y
+ CONFIG_GPIO_REGMAP=y
+ CONFIG_HARDWARE_WATCHPOINTS=y
+@@ -93,12 +97,12 @@ CONFIG_HAS_DMA=y
+ CONFIG_HAS_IOMEM=y
+ CONFIG_HAS_IOPORT=y
+ CONFIG_HAS_IOPORT_MAP=y
+-CONFIG_HWMON=y
++# CONFIG_HWMON is not set
+ CONFIG_HZ_PERIODIC=y
+-CONFIG_I2C=y
++# CONFIG_I2C is not set
+ CONFIG_I2C_ALGOBIT=y
+ CONFIG_I2C_BOARDINFO=y
+-CONFIG_I2C_GPIO=y
++# CONFIG_I2C_GPIO is not set
+ # CONFIG_I2C_RTL9300 is not set
+ CONFIG_INITRAMFS_SOURCE=""
+ CONFIG_INPUT=y
+@@ -112,6 +116,7 @@ CONFIG_IRQ_MIPS_CPU=y
+ CONFIG_IRQ_WORK=y
+ CONFIG_JFFS2_ZLIB=y
+ CONFIG_KEYBOARD_GPIO_POLLED=y
++# CONFIG_LEDS_CLASS_MULTICOLOR is not set
+ CONFIG_LEDS_GPIO=y
+ # CONFIG_LEDS_RTL8231 is not set
+ CONFIG_LIBFDT=y
+@@ -119,7 +124,7 @@ CONFIG_LOCK_DEBUGGING_SUPPORT=y
+ CONFIG_LOG_BUF_SHIFT=14
+ CONFIG_MACH_GENERIC_CORE=y
+ CONFIG_MACH_REALTEK_RTL=y
+-CONFIG_MARVELL_PHY=y
++# CONFIG_MARVELL_PHY is not set
+ CONFIG_MDIO_BUS=y
+ # CONFIG_MDIO_REALTEK_OTTO is not set
+ # CONFIG_MDIO_REALTEK_OTTO_AUX is not set
+@@ -127,7 +132,7 @@ CONFIG_MDIO_BUS=y
+ # CONFIG_MDIO_REALTEK_RTL9300 is not set
+ CONFIG_MFD_CORE=y
+ # CONFIG_MFD_HASIVO_STC8 is not set
+-CONFIG_MFD_RTL8231=y
++# CONFIG_MFD_RTL8231 is not set
+ CONFIG_MFD_SYSCON=y
+ CONFIG_MIGRATION=y
+ CONFIG_MIPS=y
+@@ -155,23 +160,25 @@ CONFIG_MIPS_RAW_APPENDED_DTB=y
+ CONFIG_MIPS_SPRAM=y
+ CONFIG_MMU_LAZY_TLB_REFCOUNT=y
+ CONFIG_MODULES_USE_ELF_REL=y
+-CONFIG_MTD_CFI_ADV_OPTIONS=y
+-CONFIG_MTD_CFI_GEOMETRY=y
+-CONFIG_MTD_CMDLINE_PARTS=y
+-CONFIG_MTD_JEDECPROBE=y
+-CONFIG_MTD_NAND_CORE=y
+-CONFIG_MTD_NAND_ECC=y
++# CONFIG_MSDOS_PARTITION is not set
++# CONFIG_MTD_CFI is not set
++# CONFIG_MTD_CFI_ADV_OPTIONS is not set
++# CONFIG_MTD_CFI_GEOMETRY is not set
++# CONFIG_MTD_CMDLINE_PARTS is not set
++# CONFIG_MTD_COMPLEX_MAPPINGS is not set
++CONFIG_MTD_GAPM_NOR=y
++# CONFIG_MTD_JEDECPROBE is not set
+ # CONFIG_MTD_NAND_ECC_REALTEK is not set
+-CONFIG_MTD_NAND_RTL8198C=y
+-CONFIG_MTD_RAW_NAND=y
+-CONFIG_MTD_SPI_NOR=y
+-CONFIG_MTD_SPLIT_BRNIMAGE_FW=y
+-CONFIG_MTD_SPLIT_EVA_FW=y
+-CONFIG_MTD_SPLIT_FIRMWARE=y
+-CONFIG_MTD_SPLIT_H3C_VFS=y
+-CONFIG_MTD_SPLIT_TPLINK_FW=y
+-CONFIG_MTD_SPLIT_UIMAGE_FW=y
+-CONFIG_MTD_VIRT_CONCAT=y
++# CONFIG_MTD_RAW_NAND is not set
++# CONFIG_MTD_SPI_NOR is not set
++# CONFIG_MTD_SPLIT_BRNIMAGE_FW is not set
++# CONFIG_MTD_SPLIT_EROFS_ROOT is not set
++# CONFIG_MTD_SPLIT_EVA_FW is not set
++# CONFIG_MTD_SPLIT_FIRMWARE is not set
++# CONFIG_MTD_SPLIT_H3C_VFS is not set
++# CONFIG_MTD_SPLIT_TPLINK_FW is not set
++# CONFIG_MTD_SPLIT_UIMAGE_FW is not set
++# CONFIG_MTD_VIRT_CONCAT is not set
+ CONFIG_NEED_DMA_MAP_STATE=y
+ CONFIG_NEED_SRCU_NMI_SAFE=y
+ CONFIG_NET_EGRESS=y
+@@ -212,7 +219,8 @@ CONFIG_PHY_RTK_PCIEPHY=y
+ # CONFIG_PHY_RTK_RTD_USB2PHY is not set
+ # CONFIG_PHY_RTK_RTD_USB3PHY is not set
+ CONFIG_PINCTRL=y
+-CONFIG_PINCTRL_RTL8231=y
++# CONFIG_PINCTRL_RTL8231 is not set
++# CONFIG_PINCTRL_SINGLE is not set
+ CONFIG_POWER_RESET=y
+ CONFIG_POWER_RESET_GPIO_RESTART=y
+ CONFIG_POWER_RESET_SYSCON=y
+@@ -244,7 +252,7 @@ CONFIG_SPI=y
+ CONFIG_SPI_MASTER=y
+ CONFIG_SPI_MEM=y
+ # CONFIG_SPI_REALTEK_SNAND is not set
+-CONFIG_SRAM=y
++# CONFIG_SRAM is not set
+ CONFIG_SWPHY=y
+ CONFIG_SYNC_R4K=y
+ CONFIG_SYSCTL_EXCEPTION_TRACE=y
+@@ -260,7 +268,7 @@ CONFIG_SYS_SUPPORTS_MIPS16=y
+ CONFIG_SYS_SUPPORTS_MIPS_CPS=y
+ CONFIG_SYS_SUPPORTS_SMP=y
+ CONFIG_TARGET_ISA_REV=2
+-CONFIG_THERMAL=y
++# CONFIG_THERMAL is not set
+ CONFIG_THERMAL_DEFAULT_GOV_STEP_WISE=y
+ CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS=0
+ CONFIG_THERMAL_GOV_STEP_WISE=y
+@@ -271,12 +279,7 @@ CONFIG_TIMER_OF=y
+ CONFIG_TIMER_PROBE=y
+ CONFIG_TREE_RCU=y
+ CONFIG_TREE_SRCU=y
+-CONFIG_USB=y
+-CONFIG_USB_COMMON=y
+-CONFIG_USB_SUPPORT=y
+-CONFIG_USB_XHCI_HCD=y
+-CONFIG_USB_XHCI_PLATFORM=y
+-CONFIG_USB_XHCI_REALTEK=y
++# CONFIG_USB_SUPPORT is not set
+ CONFIG_USE_GENERIC_EARLY_PRINTK_8250=y
+ CONFIG_USE_OF=y
+ CONFIG_WATCHDOG_CORE=y

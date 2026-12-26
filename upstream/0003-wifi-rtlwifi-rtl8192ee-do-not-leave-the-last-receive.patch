@@ -1,0 +1,49 @@
+From e7d8e36e464e52a8a92cc494c8ac438e44c36087 Mon Sep 17 00:00:00 2001
+From: Dongwon Shin
+Date: Fri, 25 Dec 2026 12:45:14 -0500
+Subject: [PATCH rtw-next 3/3] wifi: rtlwifi: rtl8192ee: do not leave the last
+ received frame in the ring
+
+rtl92ee_rx_desc_buff_remained_cnt() returns the number of received frames
+that wait in the RX ring. It uses calc_fifo_space(), which returns the
+number of free slots of a ring and therefore one less. So the newest frame
+stays in the ring until another one arrives.
+
+With little traffic this delays every frame. On an RTL8192ER access point
+the driver index in register 0x3b4 was never level with the device index
+in 77000 samples, and frames waited for up to 43 ms.
+
+Use the difference of the two indexes, as the driver did before the commit
+below. The newest frame is now read right after the device has moved its
+index, so this depends on the previous two patches, which make sure that
+the descriptor is complete by then.
+
+The problem was found and the patch was written with an AI assistant
+(Claude Opus 5.6).
+
+Fixes: 6d4beca37752 ("rtlwifi: rtl8192ee: Fix problems with calculating free space in FIFO")
+Cc: stable@vger.kernel.org
+Signed-off-by: Dongwon Shin
+---
+ drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c
+index 8b92c8284..47d9ba49f 100644
+--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c
++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/trx.c
+@@ -474,8 +474,9 @@ u16 rtl92ee_rx_desc_buff_remained_cnt(struct ieee80211_hw *hw, u8 queue_index)
+ 	if (!start_rx)
+ 		return 0;
+ 
+-	remind_cnt = calc_fifo_space(read_point, write_point,
+-				     RTL_PCI_MAX_RX_COUNT);
++	/* Number of received frames, not of free slots */
++	remind_cnt = (read_point + RTL_PCI_MAX_RX_COUNT - write_point) %
++		     RTL_PCI_MAX_RX_COUNT;
+ 
+ 	if (remind_cnt == 0)
+ 		return 0;
+-- 
+2.53.0
+

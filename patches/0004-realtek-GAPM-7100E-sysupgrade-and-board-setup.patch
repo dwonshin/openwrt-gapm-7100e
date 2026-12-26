@@ -1,0 +1,238 @@
+diff --git a/target/linux/realtek/base-files/lib/upgrade/platform.sh b/target/linux/realtek/base-files/lib/upgrade/platform.sh
+index 118a08eba7..3e4667089b 100644
+--- a/target/linux/realtek/base-files/lib/upgrade/platform.sh
++++ b/target/linux/realtek/base-files/lib/upgrade/platform.sh
+@@ -1,7 +1,7 @@
+ PART_NAME=firmware
+ REQUIRE_IMAGE_METADATA=1
+ 
+-RAMFS_COPY_BIN='ubicrc32'
++RAMFS_COPY_BIN='ubicrc32 sha256sum head tr dmesg'
+ 
+ askey_ap5100w_check_image() {
+ 	local tar_file="$1"
+@@ -130,6 +130,9 @@ platform_check_image() {
+ 	alphion,asee-1447)
+ 		alphion_asee1447_check_slot || return 1
+ 		;;
++	mercury,gapm-7100e)
++		gapm7100e_check_image "$1" || return 1
++		;;
+ 	askey,ap5100w)
+ 		askey_ap5100w_check_image "$1" || return
+ 		;;
+@@ -196,6 +199,9 @@ platform_do_upgrade() {
+ 	eltex,rg-5520)
+ 		platform_do_upgrade_rtl9607c_oneslot "$1"
+ 		;;
++	mercury,gapm-7100e)
++		gapm7100e_do_upgrade "$1"
++		;;
+ 	buffalo,wsr-1500ax2s)
+ 		buffalo_wsr1500ax2s_do_upgrade "$1"
+ 		;;
+diff --git a/target/linux/realtek/base-files/lib/upgrade/upgrade_gapm7100e.sh b/target/linux/realtek/base-files/lib/upgrade/upgrade_gapm7100e.sh
+new file mode 100644
+index 0000000000..1aa48b6a8e
+--- /dev/null
++++ b/target/linux/realtek/base-files/lib/upgrade/upgrade_gapm7100e.sh
+@@ -0,0 +1,102 @@
++# Copyright (C) 2026 Dongwon Shin
++# Written with AI assistance: code by Claude (Anthropic).
++#
++# sysupgrade for the Mercury GAPM-7100E, installed in flash slot 2.
++#
++# Only slot 2 is written: "kernel" (0x331000) and "rootfs" (0xd81000). The
++# flash driver refuses every other address, and opens the kernel part only
++# while slot2_write is set. Slot 1 (stock) and the slot selector stay as they
++# are, so a slot 2 that is incomplete makes the boot loader start stock.
++
++GAPM_ARM=/sys/module/gapm_nor/parameters/slot2_write
++GAPM_DIR=sysupgrade-mercury_gapm-7100e
++
++gapm7100e_get() { tar -xOf "$1" "$GAPM_DIR/$2" 2>/dev/null; }
++gapm7100e_control() { gapm7100e_get "$1" CONTROL | sed -n "s/^$2=\([0-9a-f]*\)\$/\1/p"; }
++gapm7100e_sha() { sha256sum | cut -d' ' -f1; }
++# mtd device number by size and name
++gapm7100e_mtd() { sed -n "s/^mtd\([0-9]*\): $2 00010000 \"$1\"\$/\1/p" /proc/mtd; }
++
++# gapm7100e_part IMAGE NAME MAGIC MINIMUM MAXIMUM
++gapm7100e_part() {
++	local size=$(gapm7100e_control "$1" "$2_SIZE") sha=$(gapm7100e_control "$1" "$2_SHA256")
++	local file=$(echo "$2" | tr A-Z a-z)
++
++	[ -n "$size" ] && [ ${#sha} = 64 ] || { echo "$file: no size or checksum in the image" >&2; return 1; }
++	[ "$size" -ge "$4" ] && [ "$size" -le "$5" ] || { echo "$file: bad size $size" >&2; return 1; }
++	[ "$(gapm7100e_get "$1" "$file" | wc -c)" -eq "$size" ] || { echo "$file: incomplete" >&2; return 1; }
++	[ "$(gapm7100e_get "$1" "$file" | head -c 4)" = "$3" ] || { echo "$file: bad signature" >&2; return 1; }
++	[ "$(gapm7100e_get "$1" "$file" | gapm7100e_sha)" = "$sha" ] || { echo "$file: bad checksum" >&2; return 1; }
++}
++
++gapm7100e_check_image() {
++	# not in the RAM installer, whose devices have other names
++	[ -n "$(gapm7100e_mtd kernel 00300000)" ] && [ -n "$(gapm7100e_mtd rootfs 00750000)" ] &&
++		[ "$(cat $GAPM_ARM 2>/dev/null)" = N ] ||
++		{ echo "This system is not installed in slot 2, or its flash driver is too old" >&2; return 1; }
++	[ "$(gapm7100e_control "$1" FORMAT)" = 1 ] || { echo "Not an image for slot 2 of this board" >&2; return 1; }
++	gapm7100e_part "$1" KERNEL cr6c 1000000 $((0x300000)) &&
++		# 1 MiB must stay free for the settings
++		gapm7100e_part "$1" ROOTFS hsqs 1000000 $((0x650000)) || return 1
++	[ $(($(gapm7100e_control "$1" ROOTFS_SIZE) % 0x10000)) = 0 ] || { echo "rootfs: bad size" >&2; return 1; }
++}
++
++# gapm7100e_same IMAGE NAME DEVICE: the flash holds the part of the image
++gapm7100e_same() {
++	[ "$(head -c "$(gapm7100e_control "$1" "$2_SIZE")" "/dev/mtd$3" | gapm7100e_sha)" = "$(gapm7100e_control "$1" "$2_SHA256")" ]
++}
++
++# erase or program errors that the flash driver has reported; mtd hides some
++gapm7100e_errors() { dmesg | grep -c 'gapm-nor .*failed'; }
++# the slot has no kernel: the first bytes are erased
++gapm7100e_no_kernel() { [ "$(head -c 16 "/dev/mtd$1" | tr '\377' x)" = xxxxxxxxxxxxxxxx ]; }
++
++# JFFS2 data starts in the block after the root file system
++gapm7100e_settings() {
++	[ "$(dd if="/dev/mtd$2" bs=65536 skip=$(($(gapm7100e_control "$1" ROOTFS_SIZE) / 65536)) count=1 2>/dev/null |
++		head -c 2 | hexdump -e '1/1 "%02x"')" = 1985 ]
++}
++
++gapm7100e_write() {
++	local errors=$(gapm7100e_errors)
++
++	# Without a kernel the loader does not accept the slot, so it goes first
++	# and comes back last. The four bytes after the root file system tell
++	# OpenWrt that the rest is free; mtd puts the saved settings there.
++	mtd erase kernel
++	gapm7100e_no_kernel "$3" || { echo "kernel was not erased"; return 1; }
++	{ gapm7100e_get "$1" rootfs; printf '\336\255\300\336'; } |
++		mtd ${UPGRADE_BACKUP:+-j "$UPGRADE_BACKUP"} write - rootfs || return 1
++	gapm7100e_same "$1" ROOTFS "$2" || { echo "rootfs reads back differently"; return 1; }
++	[ -z "$UPGRADE_BACKUP" ] || gapm7100e_settings "$1" "$2" || { echo "settings were not written"; return 1; }
++	[ "$(gapm7100e_errors)" = "$errors" ] || { echo "the flash driver reported errors"; return 1; }
++	gapm7100e_get "$1" kernel | mtd write - kernel || return 1
++	gapm7100e_same "$1" KERNEL "$3" || { echo "kernel reads back differently"; return 1; }
++}
++
++gapm7100e_do_upgrade() {
++	local kernel rootfs try
++
++	gapm7100e_check_image "$1" || { echo "Nothing was written"; return 1; }
++	kernel=$(gapm7100e_mtd kernel 00300000) rootfs=$(gapm7100e_mtd rootfs 00750000)
++	sync
++	echo 1 > $GAPM_ARM
++	[ "$(cat $GAPM_ARM 2>/dev/null)" = Y ] || { echo "The flash driver did not unlock, nothing was written"; return 1; }
++	for try in 1 2 3; do
++		gapm7100e_write "$1" "$rootfs" "$kernel" && {
++			echo 0 > $GAPM_ARM
++			echo "Slot 2 written and read back"
++			return 0
++		}
++		echo "Attempt $try failed"
++	done
++	# leave no kernel behind, so that the loader starts stock
++	mtd erase kernel
++	echo 0 > $GAPM_ARM
++	if gapm7100e_no_kernel "$kernel"; then
++		echo "Slot 2 is not usable, the boot loader will start the stock firmware"
++	else
++		echo "Slot 2 is damaged and its kernel could not be erased"
++	fi
++	return 1
++}
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-board b/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-board
+new file mode 100755
+index 0000000000..a1596e2a1c
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-board
+@@ -0,0 +1,84 @@
++#!/bin/sh /etc/rc.common
++# Copyright (C) 2026 Dongwon Shin
++# Written with AI assistance: code by Claude (Anthropic).
++#
++# GAPM-7100E: prepares the radios and addresses before the network starts.
++# - loads the factory power plan of this unit and lifts the transmit lock, so
++#   that Wi-Fi works once it is switched on in the normal settings
++# - fills in the unit's own MAC addresses and the country, only where unset
++# Wi-Fi itself stays off until the owner turns it on, as in stock OpenWrt.
++# The plans are private to the unit: /etc/gapm/plan-2g and /etc/gapm/plan-5g.
++
++START=19
++
++DBG=/sys/kernel/debug/ieee80211
++say() { logger -s -t gapm-board "$*"; }
++
++# mac OFFSET: address from the stock settings record, read only
++mac() {
++	local n m
++	n=$(sed -n 's/^mtd\([0-9]*\): 02000000 [0-9a-f]* "stock-flash"$/\1/p' /proc/mtd)
++	[ -n "$n" ] || return 1
++	[ "$(dd if=/dev/mtd${n}ro bs=1 skip=131072 count=4 2>/dev/null)" = H601 ] || return 1
++	m=$(dd if=/dev/mtd${n}ro bs=1 skip=$((131072 + $1)) count=6 2>/dev/null | hexdump -v -e '5/1 "%02x:" 1/1 "%02x"')
++	case "$m" in
++	??:??:??:??:??:??) ;;
++	*) return 1 ;;
++	esac
++	case "$m" in
++	00:00:00:*|?[13579bdf]:*) return 1 ;;
++	esac
++	echo "$m"
++}
++
++# fill CONFIG.SECTION.OPTION VALUE: only if the option is not set
++fill() {
++	[ -n "$2" ] || return 0
++	uci -q get "$1" >/dev/null || uci -q set "$1=$2"
++}
++
++save() { [ -z "$(uci -q changes "$1")" ] || uci commit "$1"; }
++
++section() { uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)\.path='.*$1.*/\1/p" | head -n 1; }
++
++# radio NAME PCI-PATH PLAN-GLOB MAC-OFFSET
++radio() {
++	local s d n=0
++	while :; do
++		s=$(section "$2"); d=
++		for d in $3; do [ -e "$d" ] && break; d=; done
++		[ -n "$s" ] && [ -n "$d" ] && break
++		n=$((n + 1))
++		[ $n -lt 20 ] || { say "$1: radio not found"; return 1; }
++		sleep 1
++	done
++	fill "wireless.$s.country" US
++	fill "wireless.default_$s.macaddr" "$(mac "$4")"
++	if ! grep -q '^lock on' "$d"; then
++		say "$1: already prepared"
++		return 0
++	fi
++	[ -s "/etc/gapm/plan-$1" ] || { say "$1: no power plan, radio stays locked"; return 1; }
++	cat "/etc/gapm/plan-$1" > "$d" && echo 1 > "${d%plan}arm" ||
++		{ say "$1: driver refused the power plan, radio stays locked"; return 1; }
++	say "$1: ready"
++}
++
++start() {
++	local b
++	b=$(uci -q show network | sed -n "s/^network\.\(.*\)\.name='br-lan'$/\1/p" | head -n 1)
++	[ -n "$b" ] && fill "network.$b.macaddr" "$(mac 7)"
++	if ! uci -q show network | grep -q "\.name='eth0'$"; then
++		uci -q batch <<-CFG
++		set network.wan_dev=device
++		set network.wan_dev.name=eth0
++		CFG
++	fi
++	b=$(uci -q show network | sed -n "s/^network\.\(.*\)\.name='eth0'$/\1/p" | head -n 1)
++	fill "network.$b.macaddr" "$(mac 13)"
++	save network
++	radio 2g 18b00000 "$DBG/phy*/tx_plan" 2515
++	radio 5g 18b20000 "$DBG/phy*/rtw88/tx_plan" 19
++	save wireless
++	return 0
++}
+diff --git a/target/linux/realtek/rtl8198c/base-files/lib/upgrade/keep.d/gapm-board b/target/linux/realtek/rtl8198c/base-files/lib/upgrade/keep.d/gapm-board
+new file mode 100644
+index 0000000000..4f8a8d2af7
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/lib/upgrade/keep.d/gapm-board
+@@ -0,0 +1 @@
++/etc/gapm/

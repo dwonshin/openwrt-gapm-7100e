@@ -1,0 +1,126 @@
+# Back up, start from RAM, install
+
+Read the whole page first. Stop at the first result that differs from what is written here. Nothing before step 4 writes to the flash.
+
+Do every step in an empty folder on the Pi. `T` is the `tools` folder of this repository:
+
+```bash
+T=~/openwrt-gapm-7100e/tools
+```
+
+> The first installation on the author's router was made with earlier forms of these tools, pinned to that router. The general forms here pass the simulations, but nobody has used them on hardware yet.
+
+## 1. Get the loader prompt
+
+Router off, cable in LAN 4. Start this, then switch the router on:
+
+```bash
+python3 $T/loader_prompt.py bootloader.log
+```
+
+Expected at the end: `RESULT: prompt found`. Use a new log name, or move the old log away, for each try.
+
+## 2. Back up the flash
+
+```bash
+bash $T/backup.sh
+```
+
+It reads all 32 MiB twice and compares. Keep the two files private and in two places. Then, on any computer:
+
+```bash
+python3 $T/make_baseline.py backup/full-1.bin backup/full-2.bin > base.sums
+python3 $T/power_plans.py backup/full-1.bin plans
+```
+
+If one of them refuses, your router differs from the author's. **Do not go on.** A router that starts from slot 2 (`FS2` in the boot log) is refused as well.
+
+## 3. Start the installer from RAM
+
+Switch the router off and on again and get the prompt as in step 1. Then:
+
+```bash
+mv bootloader.log first-bootloader.log
+python3 $T/loader_prompt.py bootloader.log
+python3 $T/ramboot.py load INSTALLER.bin SHA256_OF_IT
+```
+
+Expected: `OK: RAM content verified, ready to jump`. Now **unplug the network cable**, else the loader's network chip may write into the running kernel:
+
+```bash
+python3 $T/ramboot.py jump
+```
+
+After a minute, plug the cable back in. `ssh root@192.168.77.1` must work, without a password. A power cycle takes you back to stock at any time.
+
+Try everything you need now. This is the last point without risk for the flash.
+
+## 4. Write slot 2
+
+Take the two parts out of the system image and copy all files to the router:
+
+```bash
+tar xf SYSUPGRADE.tar --strip-components=1
+mv kernel kernel.bin && mv rootfs rootfs.bin
+sha256sum kernel.bin rootfs.bin > images.sums
+scp -O kernel.bin rootfs.bin images.sums base.sums $T/install_slot2.sh root@192.168.77.1:/tmp/
+```
+
+On the router, one after the other. `check` prints a token that is valid until the next restart:
+
+```bash
+cd /tmp && sh install_slot2.sh check
+sh install_slot2.sh trial TOKEN
+sh install_slot2.sh write TOKEN
+```
+
+- `trial` writes and erases one unused block. Only after a good trial will `write` do anything.
+- Never cut the power during `trial` and `write`. `write` takes about two minutes.
+- After a failed `write`, use `retry TOKEN` without restarting.
+- If the kernel log says `chip NOT at rest`, do not restart by command. Cut the power.
+
+Expected: `WRITE OK`. Switch the router off and on: **the stock firmware must start**, since slot 1 is still the default.
+
+## 5. Start slot 2 by hand
+
+Prompt as in step 1, then:
+
+```bash
+python3 $T/slot2_start.py load kernel.bin
+python3 $T/slot2_start.py jump
+```
+
+Unplug the cable before `jump`, as in step 3. OpenWrt now runs from flash and creates its settings area. Copy the power plans, then restart by hand once more to see that the settings survive:
+
+```bash
+ssh root@192.168.77.1 mkdir -p /etc/gapm
+scp -O plans/plan-2g plans/plan-5g root@192.168.77.1:/etc/gapm/
+ssh root@192.168.77.1 /etc/init.d/gapm-board start
+```
+
+Set a password, your country and the Wi-Fi at `http://192.168.77.1`.
+
+## 6. Make OpenWrt the default
+
+This changes one byte in the slot record, the only write below `0x31000`. The script compares the record with your backup before and after. Prompt as in step 1, then:
+
+```bash
+python3 $T/set_default.py openwrt backup/full-1.bin
+```
+
+Leave the case open for some days. Going back needs the serial console:
+
+```bash
+python3 $T/set_default.py stock backup/full-1.bin
+```
+
+## Updates
+
+From now on, no wires:
+
+```bash
+scp -O NEW-sysupgrade.tar root@192.168.77.1:/tmp/
+ssh root@192.168.77.1 sysupgrade /tmp/NEW-sysupgrade.tar
+```
+
+About two minutes. Settings are kept, packages you added are not. If the update is cut off, the loader should reject slot 2 and start stock; this was only simulated.
