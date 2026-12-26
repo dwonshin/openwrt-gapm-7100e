@@ -66,7 +66,7 @@ Results in `bin/targets/realtek/rtl8198c/`:
 | `…gapm-7100e-installer-initramfs-kernel.bin` | Starts from RAM, writes nothing by itself. For the first installation |
 | `…gapm-7100e-squashfs-sysupgrade.tar` | The system for slot 2, and later updates |
 
-The four patches give, apart from comments, the source tree of the coming test release, built in an existing build folder. There is no ready-made firmware here yet. It is planned as a test release.
+The four patches give, apart from comments, the source tree of the coming test release, built in an existing build folder. **This exact version has not run on a router yet.** The author's router runs the version before it; the changes since then were tested one by one. There is no ready-made firmware here yet. It is planned as a test release.
 
 ## Good to know
 
