@@ -14,7 +14,7 @@ Patches, tools and notes to run OpenWrt with Linux 6.18 on the Mercury GAPM-7100
 |---|---|
 | Start from flash | Yes, from the spare slot. The stock firmware stays in slot 1 |
 | Update with `sysupgrade` | Yes, settings are kept |
-| Wired network | Yes, WAN and all LAN ports |
+| Wired network | Yes, WAN and all LAN ports. Several LAN ports at once since `test-2026-12-26b` |
 | 5 GHz (RTL8814AR) | Yes, as access point **or** client, channels 36 to 48, up to 80 MHz. 194 Mbit/s down through WAN, limited by the CPU |
 | 2.4 GHz (RTL8192ER) | Yes, 20 MHz. About 30 Mbit/s down at 3 m, varies a lot |
 | Wireless bridge | Yes, with `relayd`, see [docs/bridge.md](docs/bridge.md) |
@@ -83,6 +83,7 @@ The four patches give, apart from comments, the source tree of the test release,
 | `patches/0002` | 5 GHz: `rtw88` for this board, power plan, transmit lock |
 | `patches/0003` | 2.4 GHz: `rtl8192ee` on a big endian CPU, power plan, transmit lock, bug fixes |
 | `patches/0004` | `sysupgrade` for slot 2, board setup at start, power values from the unit's own flash |
+| `patches/0005` | Wired driver: broadcasts from the router reach every LAN port |
 | `upstream/` | Three fixes for `rtl8192ee`, sent to the Linux developers on 2026-12-25. **Sent, not accepted.** One bug has been in Linux since 2015: the last received frame waited until another one arrived |
 
 ## Tests

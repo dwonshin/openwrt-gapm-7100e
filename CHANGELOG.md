@@ -2,6 +2,16 @@
 
 Newest first. All versions are test versions. [한국어](#한국어)
 
+## test-2026-12-26b
+
+- **Several LAN ports at once work now.** Before, broadcasts from the router (DHCP answers, ARP, multicast) left through only one LAN port. With a printer in LAN 4 and a phone in LAN 2, the phone got no address. With one cable everything looked fine, so the earlier tests missed it.
+  - Cause: the wired driver told the kernel bridge that the switch copies such frames to the other ports. It does not do that for frames from the CPU. Fix: `patches/0005`.
+  - Tested on the author's router: LAN 2 and LAN 4 in use together, the device on LAN 2 gets its address from the home router. Other combinations were not tried.
+- Nothing else changed: the root file system is identical to `test-2026-12-26`.
+- Known problem, not fixed: in bridge mode `relayd` once lost its route to one computer. Ping to the router worked, web and SSH did not. `/etc/init.d/relayd restart` helped.
+
+Update from an earlier test version: copy `…squashfs-sysupgrade.tar` to `/tmp` on the router and run `sysupgrade` with it. Settings stay.
+
 ## test-2026-12-26
 
 - **The LEDs work.** Before, only the red power LED was lit, because the board description had no LEDs.
@@ -27,6 +37,16 @@ First public version.
 ---
 
 ## 한국어
+
+### test-2026-12-26b
+
+- **LAN 포트를 여러 개 함께 써도 됩니다.** 이전 버전은 공유기가 모든 포트로 보내야 할 신호(DHCP 응답, ARP, 멀티캐스트)를 LAN 포트 하나로만 내보냈습니다. LAN 4에 프린터, LAN 2에 휴대폰을 꽂으니 휴대폰이 주소를 받지 못했습니다. 케이블이 하나일 때는 멀쩡해서 앞선 시험에서 놓쳤습니다.
+  - 원인: 유선 드라이버가 커널 브리지에 "이런 신호는 스위치가 다른 포트로 복사한다"고 알렸는데, CPU가 보낸 신호는 그렇지 않았습니다. 수정은 `patches/0005`입니다.
+  - 제 공유기에서 LAN 2와 LAN 4를 함께 쓰며 확인했습니다. LAN 2의 기기가 집 공유기에서 주소를 받습니다. 다른 조합은 시험하지 않았습니다.
+- 다른 것은 그대로입니다. 루트 파일 시스템이 `test-2026-12-26`과 똑같습니다.
+- 알려진 문제, 아직 고치지 않음: 브리지 모드에서 `relayd`가 컴퓨터 한 대로 가는 경로를 잃은 적이 있습니다. 공유기에 핑은 되는데 웹과 SSH가 안 됐습니다. `/etc/init.d/relayd restart`로 풀렸습니다.
+
+이전 시험판에서 올리려면 `…squashfs-sysupgrade.tar`를 공유기의 `/tmp`에 복사하고 `sysupgrade`로 설치하세요. 설정은 남습니다.
 
 ### test-2026-12-26
 

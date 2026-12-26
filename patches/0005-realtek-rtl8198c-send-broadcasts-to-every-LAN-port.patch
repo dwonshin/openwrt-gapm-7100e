@@ -1,0 +1,30 @@
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c
+index d3988eaefd..be64a12094 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c
+@@ -176,10 +176,12 @@ const struct net_device_ops rtl8198c_eth_ops = {
+  *
+  * Offloading the port to the bridge (switchdev_bridge_port_offload) is what
+  * turns the L2 knowledge into hardware: the bridge then replays its MDB to
+- * this driver and stops assuming the hardware is dumb.  tx_fwd_offload is
+- * claimed because the switch does forward between its own ports; the frames
+- * it flooded are marked in the RX path (offload_fwd_mark), which is how the
+- * software bridge avoids sending a second copy of them.
++ * this driver and stops assuming the hardware is dumb.  The switch forwards
++ * between its own ports; the frames it flooded are marked in the RX path
++ * (offload_fwd_mark), which is how the software bridge avoids sending a
++ * second copy of them.  tx_fwd_offload must not be claimed: frames from the
++ * CPU leave through exactly one port (see ph_portlist in the TX path), so
++ * the bridge has to send one copy to every port itself.
+  */
+ static void eth_bridge_port(struct rtl8198c_eth *eth, u32 port, bool join)
+ {
+@@ -227,7 +229,7 @@ static void eth_bridge_join(struct net_device *dev, struct netlink_ext_ack *exta
+ 	/* A port that cannot be offloaded still bridges in software; the
+ 	 * bridge reports -EOPNOTSUPP for the objects it then cannot place. */
+ 	err = switchdev_bridge_port_offload(dev, dev, NULL, NULL,
+-					    &rtl8198c_switchdev_nb, true,
++					    &rtl8198c_switchdev_nb, false,
+ 					    extack);
+ 	if (err) {
+ 		netdev_warn(dev, "bridge offload unavailable (%d), forwarding stays in software\n",
