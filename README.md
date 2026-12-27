@@ -13,14 +13,15 @@ Patches, tools and notes to run OpenWrt with Linux 6.18 on the Mercury GAPM-7100
 | Part | State |
 |---|---|
 | Start from flash | Yes, from the spare slot. The stock firmware stays in slot 1 |
-| Update with `sysupgrade` | Yes, settings are kept |
+| Update with `sysupgrade` | Yes, settings are kept. One update stopped halfway, cause unknown: [read this first](docs/install.md#updates) |
 | Wired network | Yes, WAN and all LAN ports. Several LAN ports at once since `test-2026-12-26b` |
-| 5 GHz (RTL8814AR) | Yes, as access point **or** client, channels 36 to 48, up to 80 MHz. 194 Mbit/s down through WAN, limited by the CPU |
+| 5 GHz (RTL8814AR) | Yes, as access point **or** client, channels 36 to 48. **Use 40 MHz, [not 80](#good-to-know).** Between about 100 and 210 Mbit/s through WAN, one direction |
 | 2.4 GHz (RTL8192ER) | Yes, 20 MHz. About 30 Mbit/s down at 3 m, varies a lot |
 | Wireless bridge | Yes, with `relayd`, see [docs/bridge.md](docs/bridge.md) |
-| LEDs | Yes, since `test-2026-12-26`. The WPS button does nothing yet |
+| LEDs | Yes, since `test-2026-12-26` |
+| Buttons | Yes, since `test-2026-12-27`. Reset restarts, WPS switches the access points off and on. The factory reset (5 seconds) is not tested |
 | Second CPU core | Off (`maxcpus=1`). Do not turn it on: data could be damaged silently. Not tried |
-| USB | Not supported yet |
+| USB | Yes, since `test-2026-12-27`. FAT32 drives open by themselves under `/mnt/usb`. USB 2 speed was seen, faster devices were not tried |
 
 | Hardware | |
 |---|---|
@@ -67,10 +68,11 @@ Results in `bin/targets/realtek/rtl8198c/`:
 | `…gapm-7100e-installer-initramfs-kernel.bin` | Starts from RAM, writes nothing by itself. For the first installation |
 | `…gapm-7100e-squashfs-sysupgrade.tar` | The system for slot 2, and later updates |
 
-The four patches give, apart from comments, the source tree of the test release, built in an existing build folder. The author's router runs it since 2026-12-26. Ready-made files are under [Releases](https://github.com/dwonshin/openwrt-gapm-7100e/releases), changes in the [changelog](CHANGELOG.md). A full build from a fresh clone with this recipe succeeded on 2026-12-26, with the patches as they were shortly before the first test release. It has not been repeated since.
+The patches and `config.seed` give, apart from comments, the source tree and the configuration of the test release, which was built in an existing build folder. The author's router runs it since 2026-12-27. Ready-made files are under [Releases](https://github.com/dwonshin/openwrt-gapm-7100e/releases), changes in the [changelog](CHANGELOG.md). A full build from a fresh clone with this recipe succeeded on 2026-12-26, with the patches as they were shortly before the first test release. It has not been repeated since.
 
 ## Good to know
 
+- **5 GHz: use 40 MHz.** With 80 MHz the receiver can go deaf: the network is on, but no device can join. The cause is not found. A fresh installation of `test-2026-12-27` starts with 40 MHz. An update keeps your old width, so check it: LuCI, *Network, Wireless*, edit the 5 GHz network, *Width* 40 MHz. The versions before are affected too, there 80 MHz is the default.
 - **The radios start locked.** At every start the router computes the power values from its own factory data and unlocks the radios. If the data is missing or damaged, they stay locked.
 - **Choose your country** in the wireless settings, for both radios. Nothing is preset, and without it 5 GHz may not start.
 - Default address: `192.168.77.1`. No password at first, Wi-Fi off, like plain OpenWrt.
@@ -84,6 +86,10 @@ The four patches give, apart from comments, the source tree of the test release,
 | `patches/0003` | 2.4 GHz: `rtl8192ee` on a big endian CPU, power plan, transmit lock, bug fixes |
 | `patches/0004` | `sysupgrade` for slot 2, board setup at start, power values from the unit's own flash |
 | `patches/0005` | Wired driver: broadcasts from the router reach every LAN port |
+| `patches/0006` | Buttons, USB with automatic opening of drives, more packages |
+| `patches/0007` | Wired driver: cache handling before the hardware gets a buffer |
+| `patches/0008` | Kernel: jffs2 never released an inode after certain renames |
+| `patches/0009` | 5 GHz: never read a frame before it has fully arrived, 40 MHz as the default width |
 | `upstream/` | Three fixes for `rtl8192ee`, sent to the Linux developers on 2026-12-25. **Sent, not accepted.** One bug has been in Linux since 2015: the last received frame waited until another one arrived |
 
 ## Tests

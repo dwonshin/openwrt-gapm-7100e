@@ -59,3 +59,13 @@ Eight LEDs in a row and a ring for WPS. The colours were read on one router whil
 - The stock firmware and Linux count the pins differently: within each group of 32, the four blocks of 8 are in reverse order. Stock pin 38 is number 6 of the second group: block 0, bit 6. In Linux that is 8 × (3 − 0) + 6 = line 30 of `gpio1`.
 - Which of the pins 35, 37, 42 and 46 belongs to which port comes from the order in the stock firmware. It fits everything seen, but was not tested pin by pin.
 - The other side of the port LEDs, stock pins 10 to 14, belongs to the switch. Leave them alone.
+
+## Buttons and USB
+
+Found by watching the pins while each button was pressed.
+
+| Part | Stock pin | Linux GPIO | |
+|---|---|---|---|
+| Reset | 30 | `gpio0` 6 | low while pressed |
+| WPS | 43 | `gpio1` 19 | low while pressed |
+| USB power | 56 | `gpio1` 0 | low = on |

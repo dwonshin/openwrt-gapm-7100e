@@ -1,0 +1,416 @@
+diff --git a/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e.dts b/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e.dts
+index 3baeff29a3..21358ada55 100644
+--- a/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e.dts
++++ b/target/linux/realtek/dts/rtl8198c_mercury_gapm-7100e.dts
+@@ -4,7 +4,8 @@
+  * Written with AI assistance: code by Claude (Anthropic).
+  *
+  * For the Mercury GAPM-7100E, installed in flash slot 2.
+- * CPU, memory, UART, wired Ethernet and PCIe (Wi-Fi). No USB.
++ * CPU, memory, UART, wired Ethernet, PCIe (Wi-Fi) and USB, whose
++ * driver is a module that /etc/init.d/gapm-usb loads.
+  *
+  * PCIe uses the SoC defaults. The reset lines and the common PHY values in
+  * rtl8198c.dtsi and the drivers match the stock kernel of this board.
+@@ -12,6 +13,7 @@
+ 
+ #include "rtl8198c.dtsi"
+ 
++#include <dt-bindings/input/input.h>
+ #include <dt-bindings/leds/common.h>
+ 
+ / {
+@@ -76,6 +78,28 @@
+ 		};
+ 	};
+ 
++	/*
++	 * Found by watching the pins while each button was pressed. Numbers in
++	 * the comments as above. BTN_0 instead of KEY_WPS_BUTTON: the script for
++	 * "wps" belongs to the wpad package.
++	 */
++	keys {
++		compatible = "gpio-keys-polled";
++		poll-interval = <100>;
++
++		button-reset {
++			label = "reset";
++			linux,code = <KEY_RESTART>;
++			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;	/* 30 */
++		};
++
++		button-wps {
++			label = "wps";
++			linux,code = <BTN_0>;
++			gpios = <&gpio1 19 GPIO_ACTIVE_LOW>;	/* 43 */
++		};
++	};
++
+ 	/* 128 MiB: assumed from one ESMT M15T1G1664A on the board. */
+ 	memory@0 {
+ 		device_type = "memory";
+@@ -105,11 +129,20 @@
+ 		output-high;
+ 		line-name = "port-leds";
+ 	};
++
++	/* stock pin 56, "usb_power_on" of the stock firmware sets it to 0 */
++	usb-power-hog {
++		gpio-hog;
++		gpios = <0 GPIO_ACTIVE_HIGH>;
++		output-low;
++		line-name = "usb-power";
++	};
+ };
+ 
+ &xhci {
+-	status = "disabled";
++	status = "okay";
+ };
++
+ &soc {
+ 	spi@1200 {
+ 		compatible = "realtek,rtl8198c-spi";
+diff --git a/target/linux/realtek/files-6.18/drivers/usb/host/xhci-realtek.c b/target/linux/realtek/files-6.18/drivers/usb/host/xhci-realtek.c
+index 791e26a4f6..b9929edb53 100644
+--- a/target/linux/realtek/files-6.18/drivers/usb/host/xhci-realtek.c
++++ b/target/linux/realtek/files-6.18/drivers/usb/host/xhci-realtek.c
+@@ -58,7 +58,7 @@
+  * polling macro that replaces the blind delay entirely:
+  *   //#define USB3_PHY_DELAY { while(!(REG32(0xb8140000)&0x10)) {}; }
+  */
+-#define USB2_PHY_DELAY	{ mdelay(1); }
++#define USB2_PHY_DELAY	{ usleep_range(1000, 1500); }
+ 
+ /*
+  * NOTE: All register addresses below are hardcoded KSEG1 (uncached)
+@@ -191,10 +191,10 @@ static void rtxh_u3_reset_phy(void)
+ 	iowrite32(ioread32(U3_IPCFG) | (1<<9), U3_IPCFG);
+ 
+ 	iowrite32(ioread32(U3_IPCFG) & ~(1<<10), U3_IPCFG);
+-	mdelay(100);
++	msleep(100);
+ 
+ 	iowrite32(ioread32(U3_IPCFG) | (1<<10), U3_IPCFG);
+-	mdelay(100);
++	msleep(100);
+ }
+ 
+ static void rtxh_u2_reset_phy(void)
+@@ -202,10 +202,10 @@ static void rtxh_u2_reset_phy(void)
+ 	iowrite32(ioread32(U3_IPCFG) | (1<<7), U3_IPCFG);
+ 
+ 	iowrite32(ioread32(U3_IPCFG) & ~(1<<8), U3_IPCFG);
+-	mdelay(100);
++	msleep(100);
+ 
+ 	iowrite32(ioread32(U3_IPCFG) | (1<<8), U3_IPCFG);
+-	mdelay(100);
++	msleep(100);
+ }
+ 
+ static void rtxh_u3_reset_mac_bus(void)
+@@ -213,10 +213,10 @@ static void rtxh_u3_reset_mac_bus(void)
+ 	iowrite32(ioread32(U3_IPCFG) | (1<<20), U3_IPCFG);
+ 
+ 	iowrite32(ioread32(U3_IPCFG) & ~(1<<21), U3_IPCFG);
+-	mdelay(100);
++	msleep(100);
+ 
+ 	iowrite32(ioread32(U3_IPCFG) | (1<<21), U3_IPCFG);
+-	mdelay(100);
++	msleep(100);
+ }
+ 
+ static void rtxh_u3_set_phy_parameters(struct device *dev) //just for rle0371
+@@ -320,7 +320,7 @@ static void rtxh_u3_set_phy_parameters(struct device *dev) //just for rle0371
+ static void rtxh_u3_train_phy(struct device *dev)
+ {
+ 	u32 tmp;
+-	static int test_count_u3 = 0;	/* FIXME: static = non-reentrant, survives module reload */
++	int test_count_u3 = 0;
+ 
+ 	/*
+ 	 * Hardcoded KSEG1 base for xHCI controller registers.
+@@ -335,7 +335,7 @@ static void rtxh_u3_train_phy(struct device *dev)
+ 
+ 	while(1) {
+ 		test_count_u3++;
+-		if (test_count_u3>100)
++		if (test_count_u3 > 20)
+ 			break;
+ 
+ 		if ((ioread32(base+0x430)&0x1000)==0x1000) {
+@@ -357,7 +357,7 @@ static void rtxh_u3_train_phy(struct device *dev)
+ 		tmp&=~(1<<1); // don't disable port
+ 		iowrite32(tmp, base+0x430);
+ 
+-		mdelay(100);	/* reduced from 500ms — USB3 warm reset spec minimum */
++		msleep(100);	/* reduced from 500ms — USB3 warm reset spec minimum */
+ 
+ 		/*
+ 		 * 0x2a0 = CCS (bit 0) + PED (bit 1) + PLS=5 (bits 5-8),
+@@ -369,11 +369,11 @@ static void rtxh_u3_train_phy(struct device *dev)
+ 		if ((ioread32(base+0x430)&0xfff)==0x2a0) {
+ 			//try USB 2.0 Port Reset
+ 			iowrite32(ioread32(base+0x420)|0x10,base+0x420);
+-			mdelay(200);
++			msleep(200);
+ 
+ 			// stop USB 2.0 Port Enable
+ 			iowrite32(ioread32(base+0x420)|0x2,base+0x420);
+-			mdelay(200);
++			msleep(200);
+ 			//clear U3 WRC & CSC
+ 			tmp=ioread32(base+0x430);
+ 			tmp|=(1<<17)|(1<<19);  // WRC CSC.
+diff --git a/target/linux/realtek/image/rtl8198c.mk b/target/linux/realtek/image/rtl8198c.mk
+index 2ff9cad3be..353c3ec4ec 100644
+--- a/target/linux/realtek/image/rtl8198c.mk
++++ b/target/linux/realtek/image/rtl8198c.mk
+@@ -41,6 +41,8 @@ endef
+ # from RAM it would format the free part of slot 2 as its overlay.
+ define Device/mercury_gapm-7100e
+   $(Device/mercury_gapm-7100e-common)
++  DEVICE_PACKAGES += kmod-usb-xhci-realtek kmod-usb-storage kmod-fs-vfat kmod-fs-exfat
++  DEVICE_PACKAGES += kmod-gpio-button-hotplug htop tcpdump-mini iperf3 luci-app-adblock luci-proto-wireguard
+   KERNEL_INSTALL := 1
+   KERNEL_INITRAMFS :=
+   IMAGES := sysupgrade.tar
+diff --git a/target/linux/realtek/modules.mk b/target/linux/realtek/modules.mk
+index 57025004f9..0b4dc28ce4 100644
+--- a/target/linux/realtek/modules.mk
++++ b/target/linux/realtek/modules.mk
+@@ -56,3 +56,18 @@ define KernelPackage/hasivo-mcu-sensor/description
+ endef
+ 
+ $(eval $(call KernelPackage,hasivo-mcu-sensor))
++
++# No AUTOLOAD on purpose: /etc/init.d/gapm-usb loads it after the start.
++define KernelPackage/usb-xhci-realtek
++  TITLE:=Realtek RTL8198C xHCI controller support
++  DEPENDS:=@TARGET_realtek_rtl8198c +kmod-usb-xhci-hcd
++  KCONFIG:=CONFIG_USB_XHCI_REALTEK
++  FILES:=$(LINUX_DIR)/drivers/usb/host/xhci-realtek.ko
++  $(call AddDepends/usb)
++endef
++
++define KernelPackage/usb-xhci-realtek/description
++ USB host controller of the RTL8198C. It is not loaded at the start.
++endef
++
++$(eval $(call KernelPackage,usb-xhci-realtek))
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/hotplug.d/block/20-gapm-usb-mount b/target/linux/realtek/rtl8198c/base-files/etc/hotplug.d/block/20-gapm-usb-mount
+new file mode 100644
+index 0000000000..5d00c380ce
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/hotplug.d/block/20-gapm-usb-mount
+@@ -0,0 +1,44 @@
++# Copyright (C) 2026 Dongwon Shin
++# Written with AI assistance: code by Claude (Anthropic).
++#
++# GAPM-7100E: opens USB drives (FAT and exFAT) as /mnt/usb/<partition>, for
++# reading and writing. /mnt/usb is a link to /tmp/usb: without a drive there is
++# no directory, so nothing meant for the drive can fill the router's flash.
++# Sourced by /sbin/hotplug-call for every block device.
++
++BASE=/tmp/usb
++
++usb_mount() {
++	local dir="$BASE/$DEVNAME"
++
++	# a drive with partitions is opened by partition
++	[ "$DEVTYPE" = disk ] && ls -d /sys/block/"$DEVNAME"/"$DEVNAME"[0-9]* >/dev/null 2>&1 && return
++	grep -q "^/dev/$DEVNAME " /proc/mounts && return
++	mkdir -p "$dir" || return
++	# Written out soon, because drives get pulled without a warning
++	if mount -t vfat -o nosuid,nodev,noatime,utf8,flush "/dev/$DEVNAME" "$dir" 2>/dev/null ||
++	   mount -t exfat -o nosuid,nodev,noatime,sync "/dev/$DEVNAME" "$dir" 2>/dev/null; then
++		logger -t gapm-usb "$DEVNAME opened as /mnt/usb/$DEVNAME"
++	else
++		rmdir "$dir"
++		[ "$DEVTYPE" = disk ] || logger -t gapm-usb "$DEVNAME is neither FAT nor exFAT, left alone"
++	fi
++}
++
++usb_unmount() {
++	local dir="$BASE/$DEVNAME"
++
++	[ -d "$dir" ] || return
++	umount -l "$dir" 2>/dev/null
++	rmdir "$dir" 2>/dev/null
++	logger -t gapm-usb "$DEVNAME removed"
++}
++
++case "$DEVNAME" in
++sd[a-z]|sd[a-z][0-9]|sd[a-z][0-9][0-9])
++	case "$ACTION" in
++	add) usb_mount ;;
++	remove) usb_unmount ;;
++	esac
++	;;
++esac
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-usb b/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-usb
+new file mode 100755
+index 0000000000..8bf00296bc
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-usb
+@@ -0,0 +1,27 @@
++#!/bin/sh /etc/rc.common
++# Loads the USB controller driver of the GAPM-7100E at the very end of the
++# start. If the router hangs while doing so, the mark stays behind and the next
++# start leaves USB off. To try again: rm /etc/gapm-usb-failed, then restart.
++
++START=99
++MARK=/etc/gapm-usb-failed
++
++load() {
++	sleep 20
++	# no try without a mark that would survive a hang
++	grep -q ' /overlay jffs2 rw' /proc/mounts && touch $MARK && sync && [ -e $MARK ] || {
++		logger -t gapm-usb "USB stays off, $MARK cannot be written"
++		return 1
++	}
++	modprobe xhci-realtek && sleep 5 && rm -f $MARK && sync
++}
++
++start() {
++	[ "$(cat /tmp/sysinfo/board_name)" = mercury,gapm-7100e ] || return 0
++	grep -q '^xhci_realtek ' /proc/modules && return 0
++	if [ -e $MARK ]; then
++		logger -t gapm-usb "USB stays off, the last try did not finish ($MARK)"
++		return 0
++	fi
++	load >/dev/null 2>&1 &
++}
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/rc.button/BTN_0 b/target/linux/realtek/rtl8198c/base-files/etc/rc.button/BTN_0
+new file mode 100755
+index 0000000000..6ffa74f5a2
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/rc.button/BTN_0
+@@ -0,0 +1,47 @@
++#!/bin/sh
++# Copyright (C) 2026 Dongwon Shin
++# Written with AI assistance: code by Claude (Anthropic).
++#
++# GAPM-7100E, WPS button: turns the access points off and on again. A radio
++# that is a client of another network stays connected, and an access point the
++# owner has switched off in the settings stays off.
++
++[ "$ACTION" = released ] || exit 0
++[ "$(cat /tmp/sysinfo/board_name)" = mercury,gapm-7100e ] || exit 0
++
++. /lib/functions.sh
++
++parked= active=
++look() {
++	local mode disabled off
++	config_get mode "$1" mode
++	config_get_bool disabled "$1" disabled 0
++	config_get_bool off "$1" gapm_off 0
++	[ "$mode" = ap ] || return 0
++	if [ "$off" = 1 ]; then
++		parked="$parked $1"
++	elif [ "$disabled" = 0 ]; then
++		active="$active $1"
++	fi
++}
++config_load wireless
++config_foreach look wifi-iface
++
++if [ -n "$parked" ]; then
++	for s in $parked; do
++		uci -q delete "wireless.$s.disabled"
++		uci -q delete "wireless.$s.gapm_off"
++	done
++	logger -t gapm-button "access points on:$parked"
++elif [ -n "$active" ]; then
++	for s in $active; do
++		uci set "wireless.$s.disabled=1"
++		uci set "wireless.$s.gapm_off=1"
++	done
++	logger -t gapm-button "access points off:$active"
++else
++	logger -t gapm-button "no access point is set up"
++	exit 0
++fi
++uci commit wireless
++wifi reload
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/91-gapm-adblock-off b/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/91-gapm-adblock-off
+new file mode 100755
+index 0000000000..a7a3544a13
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/91-gapm-adblock-off
+@@ -0,0 +1,11 @@
++# The adblock package starts enabled. Turn it off once on this board: it takes
++# much of the 128 MiB of RAM. The mark is kept with the settings, so a later
++# choice of the user survives updates.
++. /lib/functions.sh
++[ "$(board_name)" = mercury,gapm-7100e ] || exit 0
++[ -f /etc/config/adblock ] || exit 0
++[ "$(uci -q get adblock.global.gapm_init)" = 1 ] && exit 0
++uci set adblock.global.adb_enabled=0
++uci set adblock.global.gapm_init=1
++uci commit adblock
++exit 0
+diff --git a/target/linux/realtek/rtl8198c/base-files/mnt/usb b/target/linux/realtek/rtl8198c/base-files/mnt/usb
+new file mode 120000
+index 0000000000..185f2f76fc
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/mnt/usb
+@@ -0,0 +1 @@
++/tmp/usb
+\ No newline at end of file
+diff --git a/target/linux/realtek/rtl8198c/config-6.18 b/target/linux/realtek/rtl8198c/config-6.18
+index b78c56139b..d84f7b0fbc 100644
+--- a/target/linux/realtek/rtl8198c/config-6.18
++++ b/target/linux/realtek/rtl8198c/config-6.18
+@@ -54,7 +54,7 @@ CONFIG_DMA_NONCOHERENT=y
+ CONFIG_DTC=y
+ CONFIG_EARLY_PRINTK=y
+ CONFIG_EARLY_PRINTK_8250=y
+-# CONFIG_EFI_PARTITION is not set
++CONFIG_EFI_PARTITION=y
+ CONFIG_EXCLUSIVE_SYSTEM_RAM=y
+ CONFIG_FIXED_PHY=y
+ CONFIG_FS_IOMAP=y
+@@ -115,7 +115,7 @@ CONFIG_IRQ_FORCED_THREADING=y
+ CONFIG_IRQ_MIPS_CPU=y
+ CONFIG_IRQ_WORK=y
+ CONFIG_JFFS2_ZLIB=y
+-CONFIG_KEYBOARD_GPIO_POLLED=y
++# CONFIG_KEYBOARD_GPIO_POLLED is not set
+ # CONFIG_LEDS_CLASS_MULTICOLOR is not set
+ CONFIG_LEDS_GPIO=y
+ # CONFIG_LEDS_RTL8231 is not set
+@@ -160,7 +160,7 @@ CONFIG_MIPS_RAW_APPENDED_DTB=y
+ CONFIG_MIPS_SPRAM=y
+ CONFIG_MMU_LAZY_TLB_REFCOUNT=y
+ CONFIG_MODULES_USE_ELF_REL=y
+-# CONFIG_MSDOS_PARTITION is not set
++CONFIG_MSDOS_PARTITION=y
+ # CONFIG_MTD_CFI is not set
+ # CONFIG_MTD_CFI_ADV_OPTIONS is not set
+ # CONFIG_MTD_CFI_GEOMETRY is not set
+@@ -279,7 +279,7 @@ CONFIG_TIMER_OF=y
+ CONFIG_TIMER_PROBE=y
+ CONFIG_TREE_RCU=y
+ CONFIG_TREE_SRCU=y
+-# CONFIG_USB_SUPPORT is not set
++CONFIG_USB_SUPPORT=y
+ CONFIG_USE_GENERIC_EARLY_PRINTK_8250=y
+ CONFIG_USE_OF=y
+ CONFIG_WATCHDOG_CORE=y
+diff --git a/target/linux/realtek/rtl8198c/target.mk b/target/linux/realtek/rtl8198c/target.mk
+index aafc5b674f..9477ddccf1 100644
+--- a/target/linux/realtek/rtl8198c/target.mk
++++ b/target/linux/realtek/rtl8198c/target.mk
+@@ -4,7 +4,7 @@ SUBTARGET:=rtl8198c
+ CPU_TYPE:=24kc
+ BOARD:=realtek
+ BOARDNAME:=Realtek MIPS RTL8198C
+-FEATURES+=nand
++FEATURES+=nand usb
+ 
+ define Target/Description
+ 	Build firmware images for Realtek RTL8198C based boards.

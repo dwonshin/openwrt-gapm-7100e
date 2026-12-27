@@ -1,0 +1,589 @@
+diff --git a/package/kernel/mac80211/patches/rtl/112-rtw88-8814a-20mhz-first-after-power-on.patch b/package/kernel/mac80211/patches/rtl/112-rtw88-8814a-20mhz-first-after-power-on.patch
+new file mode 100644
+index 0000000000..3034563d09
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/112-rtw88-8814a-20mhz-first-after-power-on.patch
+@@ -0,0 +1,45 @@
++Subject: [PATCH] wifi: rtw88: 8814a: go through 20 MHz after power-on
++
++Seen on a GAPM-7100E: when the first channel after power-on is 80 MHz wide,
++the receiver counts every signal as a false alarm and decodes nothing. When
++the chip is set to 20 MHz first and then to 80 MHz, it works. The registers
++are the same in both cases, so the order matters.
++
++A station scans with 20 MHz first and is not affected. An access point gets
++its final width with the first set_channel().
++
++This is not enough: with this patch the receiver went deaf again later when
++80 MHz was the saved width. Use 40 MHz on this board.
++
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtw88/rtw8814a.c
+++++ b/drivers/net/wireless/realtek/rtw88/rtw8814a.c
++@@ -1259,8 +1259,25 @@
++ 
++ 	if (new_band != old_band ||
++ 	    new_band != rtwdev->hal.programmed_band_type) {
++-		rtw8814a_switch_band(rtwdev, new_band, bw);
+++		/* After power-on the chip must be set to 20 MHz before it goes
+++		 * to 80 MHz. Set to 80 MHz at once, it hears nothing but false
+++		 * alarms. A station scans first and so never meets this, an
+++		 * access point does.
+++		 */
+++		rtw8814a_switch_band(rtwdev, new_band, RTW_CHANNEL_WIDTH_20);
++ 		rtwdev->hal.programmed_band_type = new_band;
+++
+++		if (bw != RTW_CHANNEL_WIDTH_20) {
+++			rtw8814a_switch_channel(rtwdev,
+++						rtwdev->hal.primary_channel);
+++			rtw8814a_set_bw_mode(rtwdev, new_band,
+++					     rtwdev->hal.primary_channel,
+++					     RTW_CHANNEL_WIDTH_20,
+++					     RTW_SC_DONT_CARE);
+++			if (rtwdev->hal.antenna_rx == BB_PATH_BC)
+++				rtw8814a_set_sec_cca_2r(rtwdev,
+++							RTW_CHANNEL_WIDTH_20);
+++		}
++ 	}
++ 
++ 	rtw8814a_switch_channel(rtwdev, channel);
+diff --git a/package/kernel/mac80211/patches/rtl/113-rtw88-8814a-wait-for-the-rx-descriptor.patch b/package/kernel/mac80211/patches/rtl/113-rtw88-8814a-wait-for-the-rx-descriptor.patch
+new file mode 100644
+index 0000000000..090beb8015
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/113-rtw88-8814a-wait-for-the-rx-descriptor.patch
+@@ -0,0 +1,516 @@
++Subject: [PATCH] wifi: rtw88: pci: 8814a: wait for the RX descriptor
++
++On an RTL8814AE in a Realtek RTL8198C router the RX index register can be
++ahead of the descriptor in memory. rtw_pci_dma_check() noticed that ("pci bus
++timeout, check dma status"), but the frame was read all the same.
++
++Measured: in two runs with 2.3 million descriptors together, 44 were not
++finished at the first look. All of them got their tag within 2 us, none was
++wrong or missing. In the second run the buffers had been filled with a
++pattern: no frame was incomplete once its tag was there.
++
++Take a descriptor only when its tag is the expected one. A free descriptor
++carries a tag which the device never sends, so that tag 0 is not mistaken.
++Spin for at most 20 us in one poll, then keep the NAPI and look again in the
++next polls. If the tag does not come within 20 ms, stop RX and restart the
++device like after a firmware crash, with the transmitter locked. If it is
++locked already, RX just stays off until the next start. Drop the request if
++the device was stopped in the meantime.
++
++RX stays masked while the NAPI owns the ring and after a stall. Set up the
++ring only while RX DMA is off, switch a device off that was left on, free all
++descriptors then, and pass an error on. End a restart also when the device is
++stopped during it, and do not arm the transmitter while one is going on.
++
++Count every descriptor for the NAPI budget, also those which are not
++delivered. Ignore an index beyond the ring. Free the interrupt before the
++registers are unmapped.
++
++Author: Dongwon Shin
++Assisted-by: Claude (Anthropic)
++
++---
++--- a/drivers/net/wireless/realtek/rtw88/debug.c
+++++ b/drivers/net/wireless/realtek/rtw88/debug.c
++@@ -1214,7 +1214,8 @@
++ 		    rtwdev->hal.antenna_tx != BB_PATH_BC ||
++ 		    !rtwdev->txplan.valid) {
++ 			ret = -EPERM;
++-		} else if (test_bit(RTW_FLAG_RUNNING, rtwdev->flags)) {
+++		} else if (test_bit(RTW_FLAG_RUNNING, rtwdev->flags) ||
+++			   test_bit(RTW_FLAG_RESTARTING, rtwdev->flags)) {
++ 			ret = -EBUSY;
++ 		} else {
++ 			WRITE_ONCE(rtwdev->tx_locked, false);
++--- a/drivers/net/wireless/realtek/rtw88/mac.c
+++++ b/drivers/net/wireless/realtek/rtw88/mac.c
++@@ -821,7 +821,9 @@
++ 		goto dlfw_fail;
++ 
++ 	/* reset desc and index */
++-	rtw_hci_setup(rtwdev);
+++	ret = rtw_hci_setup(rtwdev);
+++	if (ret)
+++		goto dlfw_fail;
++ 
++ 	rtwdev->h2c.last_box_num = 0;
++ 	rtwdev->h2c.seq = 0;
++@@ -973,7 +975,9 @@
++ 		goto out;
++ 
++ 	/* reset desc and index */
++-	rtw_hci_setup(rtwdev);
+++	ret = rtw_hci_setup(rtwdev);
+++	if (ret)
+++		goto out;
++ 
++ 	rtwdev->h2c.last_box_num = 0;
++ 	rtwdev->h2c.seq = 0;
++--- a/drivers/net/wireless/realtek/rtw88/mac80211.c
+++++ b/drivers/net/wireless/realtek/rtw88/mac80211.c
++@@ -68,6 +68,8 @@
++ 
++ 	mutex_lock(&rtwdev->mutex);
++ 	rtw_core_stop(rtwdev);
+++	/* A restart that finds no open interface does not report its end */
+++	clear_bit(RTW_FLAG_RESTARTING, rtwdev->flags);
++ 	mutex_unlock(&rtwdev->mutex);
++ }
++ 
++--- a/drivers/net/wireless/realtek/rtw88/main.c
+++++ b/drivers/net/wireless/realtek/rtw88/main.c
++@@ -633,8 +633,11 @@
++ 
++ void rtw_fw_recovery(struct rtw_dev *rtwdev)
++ {
++-	if (!test_bit(RTW_FLAG_RESTARTING, rtwdev->flags))
++-		ieee80211_queue_work(rtwdev->hw, &rtwdev->fw_recovery_work);
+++	if (test_bit(RTW_FLAG_RESTARTING, rtwdev->flags))
+++		return;
+++
+++	WRITE_ONCE(rtwdev->recovery_gen, READ_ONCE(rtwdev->start_gen));
+++	ieee80211_queue_work(rtwdev->hw, &rtwdev->fw_recovery_work);
++ }
++ EXPORT_SYMBOL(rtw_fw_recovery);
++ 
++@@ -677,6 +680,16 @@
++ 					      fw_recovery_work);
++ 
++ 	mutex_lock(&rtwdev->mutex);
+++	/* Stopped since the request: the device was powered off, which ended
+++	 * what the request was about. A later start is not to be blamed for it.
+++	 */
+++	if (rtwdev->chip->id == RTW_CHIP_TYPE_8814A &&
+++	    (!test_bit(RTW_FLAG_RUNNING, rtwdev->flags) ||
+++	     READ_ONCE(rtwdev->recovery_gen) != rtwdev->start_gen)) {
+++		mutex_unlock(&rtwdev->mutex);
+++		rtw_info(rtwdev, "stopped before the restart, nothing to recover\n");
+++		return;
+++	}
++ 	/* Never send again by itself after a firmware crash */
++ 	if (rtwdev->chip->id == RTW_CHIP_TYPE_8814A)
++ 		WRITE_ONCE(rtwdev->tx_locked, true);
++@@ -1374,6 +1387,19 @@
++ 	return LPS_DEEP_MODE_NONE;
++ }
++ 
+++/* If the device was left on, switch it off and try again */
+++static int rtw_hci_setup_off(struct rtw_dev *rtwdev)
+++{
+++	int ret = rtw_hci_setup(rtwdev);
+++
+++	if (ret != -EBUSY)
+++		return ret;
+++
+++	rtw_mac_power_off(rtwdev);
+++
+++	return rtw_hci_setup(rtwdev);
+++}
+++
++ int rtw_power_on(struct rtw_dev *rtwdev)
++ {
++ 	const struct rtw_chip_info *chip = rtwdev->chip;
++@@ -1381,7 +1407,7 @@
++ 	bool wifi_only;
++ 	int ret;
++ 
++-	ret = rtw_hci_setup(rtwdev);
+++	ret = rtw_hci_setup_off(rtwdev);
++ 	if (ret) {
++ 		rtw_err(rtwdev, "failed to setup hci\n");
++ 		goto err;
++@@ -1519,6 +1545,8 @@
++ {
++ 	int ret;
++ 
+++	WRITE_ONCE(rtwdev->start_gen, rtwdev->start_gen + 1);
+++
++ 	ret = rtwdev->chip->ops->power_on(rtwdev);
++ 	if (ret)
++ 		return ret;
++@@ -1955,7 +1983,7 @@
++ 	struct rtw_fw_state *fw = &rtwdev->fw;
++ 	int ret;
++ 
++-	ret = rtw_hci_setup(rtwdev);
+++	ret = rtw_hci_setup_off(rtwdev);
++ 	if (ret) {
++ 		rtw_err(rtwdev, "failed to setup hci\n");
++ 		goto err;
++--- a/drivers/net/wireless/realtek/rtw88/main.h
+++++ b/drivers/net/wireless/realtek/rtw88/main.h
++@@ -2137,6 +2137,9 @@
++ 	bool need_rfk;
++ 	struct completion fw_scan_density;
++ 	bool ap_active;
+++	/* which start the ring belongs to, and which one asked for a restart */
+++	u32 start_gen;
+++	u32 recovery_gen;
++ 	bool tx_locked;	/* 8814A: set at probe, cleared by tx_arm only */
++ 
++ 	bool led_registered;
++--- a/drivers/net/wireless/realtek/rtw88/pci.c
+++++ b/drivers/net/wireless/realtek/rtw88/pci.c
++@@ -237,6 +237,22 @@
++ 	return 0;
++ }
++ 
+++/* The device counts its tags from 0 to RX_TAG_MAX - 1. On the 8814A a free
+++ * descriptor carries a tag which it never sends, so that tag 0 is not mistaken.
+++ */
+++#define RTW_PCI_RX_TAG_FREE	0xffff
+++
+++static void rtw_pci_free_rx_desc(struct rtw_dev *rtwdev,
+++				 struct rtw_pci_rx_buffer_desc *buf_desc)
+++{
+++	u32 tag = rtwdev->chip->id == RTW_CHIP_TYPE_8814A ?
+++		  RTW_PCI_RX_TAG_FREE : 0;
+++
+++	/* size and tag in one write */
+++	WRITE_ONCE(*(__le32 *)buf_desc,
+++		   cpu_to_le32(tag << 16 | RTK_PCI_RX_BUF_SIZE));
+++}
+++
++ static int rtw_pci_reset_rx_desc(struct rtw_dev *rtwdev, struct sk_buff *skb,
++ 				 struct rtw_pci_rx_ring *rx_ring,
++ 				 u32 idx, u32 desc_sz)
++@@ -256,9 +272,8 @@
++ 	*((dma_addr_t *)skb->cb) = dma;
++ 	buf_desc = (struct rtw_pci_rx_buffer_desc *)(rx_ring->r.head +
++ 						     idx * desc_sz);
++-	memset(buf_desc, 0, sizeof(*buf_desc));
++-	buf_desc->buf_size = cpu_to_le16(RTK_PCI_RX_BUF_SIZE);
++ 	buf_desc->dma = cpu_to_le32(dma);
+++	rtw_pci_free_rx_desc(rtwdev, buf_desc);
++ 
++ 	return 0;
++ }
++@@ -275,9 +290,8 @@
++ 
++ 	buf_desc = (struct rtw_pci_rx_buffer_desc *)(rx_ring->r.head +
++ 						     idx * desc_sz);
++-	memset(buf_desc, 0, sizeof(*buf_desc));
++-	buf_desc->buf_size = cpu_to_le16(RTK_PCI_RX_BUF_SIZE);
++ 	buf_desc->dma = cpu_to_le32(dma);
+++	rtw_pci_free_rx_desc(rtwdev, buf_desc);
++ }
++ 
++ static int rtw_pci_init_rx_ring(struct rtw_dev *rtwdev,
++@@ -555,13 +569,56 @@
++ 	rtwpci->rx_tag = 0;
++ }
++ 
+++/* Setup runs twice for each start: with the MAC off, when REG_CR reads 0xea,
+++ * and after the firmware download, before RX is enabled for the first time
+++ * since the MAC was off. A device without power for its MAC writes nothing, and
+++ * this read does not return before its earlier writes have arrived.
+++ */
+++static bool rtw_pci_rx_dma_off(struct rtw_dev *rtwdev)
+++{
+++	u8 cr = rtw_read8(rtwdev, REG_CR);
+++
+++	return cr == 0xea ||
+++	       !(cr & (BIT_HCI_RXDMA_EN | BIT_RXDMA_EN | BIT_MACRXEN));
+++}
+++
+++/* Frames that nobody took before the stop left their tags behind. Free all
+++ * descriptors, after the reset of the DMA interface has arrived.
+++ */
+++static void rtw_pci_restart_rx_ring(struct rtw_dev *rtwdev,
+++				    struct rtw_pci *rtwpci)
+++{
+++	struct rtw_pci_ring *r = &rtwpci->rx_rings[RTW_RX_QUEUE_MPDU].r;
+++	u32 i;
+++
+++	rtw_read32(rtwdev, RTK_PCI_CTRL);
+++
+++	for (i = 0; i < r->len; i++)
+++		rtw_pci_free_rx_desc(rtwdev, (struct rtw_pci_rx_buffer_desc *)
+++				     (r->head + i * rtwdev->chip->rx_buf_desc_sz));
+++	dma_wmb();
+++
+++	rtwpci->rx_late = false;
+++	rtwpci->rx_late_since = 0;
+++	WRITE_ONCE(rtwpci->rx_stalled, false);
+++}
+++
++ static int rtw_pci_setup(struct rtw_dev *rtwdev)
++ {
++ 	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
++ 
+++	if (rtwdev->chip->id == RTW_CHIP_TYPE_8814A &&
+++	    !rtw_pci_rx_dma_off(rtwdev)) {
+++		rtw_err(rtwdev, "RX DMA still on, the ring stays as it is\n");
+++		return -EBUSY;
+++	}
+++
++ 	rtw_pci_reset_trx_ring(rtwdev);
++ 	rtw_pci_dma_reset(rtwdev, rtwpci);
++ 
+++	if (rtwdev->chip->id == RTW_CHIP_TYPE_8814A)
+++		rtw_pci_restart_rx_ring(rtwdev, rtwpci);
+++
++ 	return 0;
++ }
++ 
++@@ -711,6 +768,76 @@
++ 	dev_kfree_skb_any(prev);
++ }
++ 
+++/* The RX index of the RTL8814A can be ahead of the descriptor in memory, by
+++ * about 1 us in all cases seen. Spin for at most RX_SPIN_US in one poll,
+++ * then only look again in the next polls. Give up after RX_STALL_US.
+++ */
+++#define RTW_PCI_RX_SPIN_US	20
+++#define RTW_PCI_RX_STALL_US	(20 * USEC_PER_MSEC)
+++
+++/* True if the device has finished the descriptor and its buffer. If not, the
+++ * descriptor, its buffer, the index and the tag stay as they are.
+++ */
+++static bool rtw_pci_rx_ready(struct rtw_dev *rtwdev,
+++			     struct rtw_pci_rx_ring *rx_ring, u32 idx)
+++{
+++	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+++	__le32 *desc = (__le32 *)(rx_ring->r.head +
+++				  idx * rtwdev->chip->rx_buf_desc_sz);
+++
+++	/* size in the low half, tag in the high half */
+++	while ((le32_to_cpu(READ_ONCE(*desc)) >> 16) != rtwpci->rx_tag) {
+++		if (!rtwpci->rx_late_since)
+++			rtwpci->rx_late_since = ktime_get();
+++
+++		if (rtwpci->rx_spin_us) {
+++			rtwpci->rx_spin_us--;
+++			udelay(1);
+++			continue;
+++		}
+++
+++		if (ktime_us_delta(ktime_get(), rtwpci->rx_late_since) >
+++		    RTW_PCI_RX_STALL_US) {
+++			WRITE_ONCE(rtwpci->rx_stalled, true);
+++			rtw_err(rtwdev,
+++				"RX descriptor %u never finished: %08x, tag %u expected\n",
+++				idx, le32_to_cpu(READ_ONCE(*desc)),
+++				rtwpci->rx_tag);
+++			/* A recovery locks the transmitter first, and it is
+++			 * unlocked only while the device is stopped. So if it
+++			 * is locked there is nothing to save on the air: RX
+++			 * stays off until the next start, no restart loop.
+++			 */
+++			if (READ_ONCE(rtwdev->tx_locked))
+++				rtw_err(rtwdev, "TX is locked, RX stays off\n");
+++			else
+++				rtw_fw_recovery(rtwdev);
+++			return false;
+++		}
+++
+++		rtwpci->rx_late = true;
+++		return false;
+++	}
+++
+++	/* Read the frame only after its descriptor */
+++	dma_rmb();
+++
+++	rtwpci->rx_late_since = 0;
+++	rtwpci->rx_tag = (rtwpci->rx_tag + 1) % RX_TAG_MAX;
+++
+++	return true;
+++}
+++
+++/* RX stays masked while the poll owns the ring or after a stall. The poll
+++ * unmasks it when it is done.
+++ */
+++static bool rtw_pci_rx_masked(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
+++{
+++	return rtwdev->chip->id == RTW_CHIP_TYPE_8814A &&
+++	       (READ_ONCE(rtwpci->rx_stalled) ||
+++		test_bit(NAPI_STATE_SCHED, &rtwpci->napi.state));
+++}
+++
++ static void rtw_pci_dma_check(struct rtw_dev *rtwdev,
++ 			      struct rtw_pci_rx_ring *rx_ring,
++ 			      u32 idx)
++@@ -1052,6 +1179,9 @@
++ 	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
++ 	struct napi_struct *napi = &rtwpci->napi;
++ 
+++	if (READ_ONCE(rtwpci->rx_stalled))
+++		return;
+++
++ 	napi_schedule(napi);
++ }
++ 
++@@ -1065,6 +1195,8 @@
++ 	ring = &rtwpci->rx_rings[RTW_RX_QUEUE_MPDU];
++ 	tmp = rtw_read32(rtwdev, RTK_PCI_RXBD_IDX_MPDUQ);
++ 	cur_wp = u32_get_bits(tmp, TRX_BD_HW_IDX_MASK);
+++	if (unlikely(cur_wp >= ring->r.len))
+++		return 0;
++ 	if (cur_wp >= ring->r.wp)
++ 		count = cur_wp - ring->r.wp;
++ 	else
++@@ -1085,6 +1217,7 @@
++ 	struct rtw_rx_pkt_stat pkt_stat;
++ 	struct sk_buff *skb, *new;
++ 	u32 cur_rp = ring->r.rp;
+++	bool strict = chip->id == RTW_CHIP_TYPE_8814A;
++ 	u32 count, rx_done = 0;
++ 	u32 pkt_offset;
++ 	dma_addr_t dma;
++@@ -1092,11 +1225,17 @@
++ 	u8 *rx_desc;
++ 	int ret;
++ 
+++	if (unlikely(rtwpci->rx_stalled))
+++		return 0;
+++
++ 	count = rtw_pci_get_hw_rx_ring_nr(rtwdev, rtwpci);
++ 	count = min(count, limit);
++ 
++ 	while (count--) {
++-		rtw_pci_dma_check(rtwdev, ring, cur_rp);
+++		if (!strict)
+++			rtw_pci_dma_check(rtwdev, ring, cur_rp);
+++		else if (!rtw_pci_rx_ready(rtwdev, ring, cur_rp))
+++			break;
++ 		skb = ring->buf[cur_rp];
++ 		dma = *((dma_addr_t *)skb->cb);
++ 		dma_sync_single_for_cpu(rtwdev->dev, dma, RTK_PCI_RX_BUF_SIZE,
++@@ -1137,10 +1276,12 @@
++ 			rtw_rx_stats(rtwdev, pkt_stat.vif, new);
++ 			memcpy(new->cb, &rx_status, sizeof(rx_status));
++ 			ieee80211_rx_napi(rtwdev->hw, NULL, new, napi);
++-			rx_done++;
++ 		}
++ 
++ next_rp:
+++		/* every descriptor counts for the budget, delivered or not */
+++		rx_done++;
+++
++ 		/* new skb delivered to mac80211, re-enable original skb DMA */
++ 		rtw_pci_sync_rx_desc_device(rtwdev, dma, ring, cur_rp,
++ 					    buf_desc_sz);
++@@ -1150,6 +1291,9 @@
++ 			cur_rp = 0;
++ 	}
++ 
+++	if (!rx_done)
+++		return 0;
+++
++ 	ring->r.rp = cur_rp;
++ 	/* 'rp', the last position we have read, is seen as previous posistion
++ 	 * of 'wp' that is used to calculate 'count' next time.
++@@ -1235,7 +1379,8 @@
++ 
++ 	/* all of the jobs for this interrupt have been done */
++ 	if (rtwpci->running)
++-		rtw_pci_enable_interrupt(rtwdev, rtwpci, rx);
+++		rtw_pci_enable_interrupt(rtwdev, rtwpci,
+++					 rx || rtw_pci_rx_masked(rtwdev, rtwpci));
++ 	spin_unlock_bh(&rtwpci->irq_lock);
++ 
++ 	return IRQ_HANDLED;
++@@ -1701,6 +1846,10 @@
++ 	if (rtwpci->rx_no_aspm)
++ 		rtw_pci_link_ps(rtwdev, false);
++ 
+++	rtwpci->rx_late = false;
+++	/* for all descriptors of this poll, none if one is late already */
+++	rtwpci->rx_spin_us = rtwpci->rx_late_since ? 0 : RTW_PCI_RX_SPIN_US;
+++
++ 	while (work_done < budget) {
++ 		u32 work_done_once;
++ 
++@@ -1709,20 +1858,38 @@
++ 		if (work_done_once == 0)
++ 			break;
++ 		work_done += work_done_once;
+++		if (rtwpci->rx_late || rtwpci->rx_stalled)
+++			break;
++ 	}
++-	if (work_done < budget) {
++-		napi_complete_done(napi, work_done);
+++
+++	/* Keep the NAPI, so that it polls again soon and without an interrupt.
+++	 * It ends when the descriptor comes, after RTW_PCI_RX_STALL_US or when
+++	 * the device is stopped.
+++	 */
+++	if (rtwpci->rx_late && READ_ONCE(rtwpci->running))
+++		work_done = budget;
+++
+++	/* If it was scheduled again in the meantime, the next poll unmasks */
+++	if (work_done < budget && napi_complete_done(napi, work_done)) {
+++		/* The interrupt thread schedules under this lock too, so RX is
+++		 * never unmasked while the NAPI owns the ring.
+++		 */
++ 		spin_lock_bh(&rtwpci->irq_lock);
++ 		if (rtwpci->running)
++-			rtw_pci_enable_interrupt(rtwdev, rtwpci, false);
++-		spin_unlock_bh(&rtwpci->irq_lock);
+++			rtw_pci_enable_interrupt(rtwdev, rtwpci,
+++						 rtw_pci_rx_masked(rtwdev, rtwpci));
++ 		/* When ISR happens during polling and before napi_complete
++ 		 * while no further data is received. Data on the dma_ring will
++ 		 * not be processed immediately. Check whether dma ring is
++ 		 * empty and perform napi_schedule accordingly.
++ 		 */
++-		if (rtw_pci_get_hw_rx_ring_nr(rtwdev, rtwpci))
+++		if (rtwpci->running && !rtwpci->rx_stalled &&
+++		    rtw_pci_get_hw_rx_ring_nr(rtwdev, rtwpci)) {
++ 			napi_schedule(napi);
+++			rtw_pci_enable_interrupt(rtwdev, rtwpci,
+++						 rtw_pci_rx_masked(rtwdev, rtwpci));
+++		}
+++		spin_unlock_bh(&rtwpci->irq_lock);
++ 	}
++ 	if (rtwpci->rx_no_aspm)
++ 		rtw_pci_link_ps(rtwdev, true);
++@@ -1929,10 +2096,11 @@
++ 
++ 	rtw_unregister_hw(rtwdev, hw);
++ 	rtw_pci_disable_interrupt(rtwdev, rtwpci);
+++	/* the handler uses the registers, also for a shared interrupt */
+++	rtw_pci_free_irq(rtwdev, pdev);
++ 	rtw_pci_napi_deinit(rtwdev);
++ 	rtw_pci_destroy(rtwdev, pdev);
++ 	rtw_pci_declaim(rtwdev, pdev);
++-	rtw_pci_free_irq(rtwdev, pdev);
++ 	rtw_core_deinit(rtwdev);
++ 	ieee80211_free_hw(hw);
++ }
++--- a/drivers/net/wireless/realtek/rtw88/pci.h
+++++ b/drivers/net/wireless/realtek/rtw88/pci.h
++@@ -219,6 +219,13 @@
++ 	struct napi_struct napi;
++ 
++ 	u16 rx_tag;
+++	/* 8814A only: */
+++	/* the next descriptor is announced, but not finished yet */
+++	bool rx_late;
+++	/* it never came, RX stays off until the ring is set up again */
+++	bool rx_stalled;
+++	u8 rx_spin_us;
+++	ktime_t rx_late_since;
++ 	DECLARE_BITMAP(tx_queued, RTK_MAX_TX_QUEUE_NUM);
++ 	struct rtw_pci_tx_ring tx_rings[RTK_MAX_TX_QUEUE_NUM];
++ 	struct rtw_pci_rx_ring rx_rings[RTK_MAX_RX_QUEUE_NUM];
+diff --git a/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc b/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
+index da5d0975ce..81af01b371 100644
+--- a/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
++++ b/package/network/config/wifi-scripts/files/lib/wifi/mac80211.uc
+@@ -80,6 +80,11 @@ for (let phy_name, phy in wlan) {
+ 		else if (width > 80)
+ 			width = 80;
+ 
++		/* 80 MHz is not reliable on this board: the receiver can go deaf */
++		if (band_name == "5G" && width > 40 &&
++		    trim(readfile("/tmp/sysinfo/board_name")) == "mercury,gapm-7100e")
++			width = 40;
++
+ 		let htmode = filter(htmode_order, (m) => band[lc(m)])[0];
+ 		if (htmode)
+ 			htmode += width;

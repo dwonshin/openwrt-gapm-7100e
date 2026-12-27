@@ -99,7 +99,7 @@ ssh root@192.168.77.1 'logread | grep gapm-board'
 
 Expected: `2g: ready` and `5g: ready`. Restart by hand once more to see that your settings survive.
 
-Set a password, your country (both radios) and the Wi-Fi at `http://192.168.77.1`.
+Set a password, your country (both radios) and the Wi-Fi at `http://192.168.77.1`. On 5 GHz, leave the width at 40 MHz, see [Good to know](../README.md#good-to-know).
 
 ## 6. Make OpenWrt the default
 
@@ -117,11 +117,15 @@ python3 $T/set_default.py stock backup/full-1.bin
 
 ## Updates
 
-From now on, no wires:
+From now on, normally no wires. **But keep the serial console within reach:** on 2026-12-26 one of the author's updates stopped in the middle, cause unknown. The loader rejected slot 2 and started the stock firmware, and OpenWrt had to be written again as in step 4. No other update failed.
+
+Do not use the web page or plain `sysupgrade`. `tools/update.sh` takes the Wi-Fi drivers out of memory before anything is written. The author's last four updates were done in this way. The script here is a general form of the one used then and has not run on hardware in this form.
 
 ```bash
-scp -O NEW-sysupgrade.tar root@192.168.77.1:/tmp/
-ssh root@192.168.77.1 sysupgrade /tmp/NEW-sysupgrade.tar
+scp -O NEW-sysupgrade.tar $T/update.sh root@192.168.77.1:/tmp/
+ssh root@192.168.77.1 sh /tmp/update.sh /tmp/NEW-sysupgrade.tar SHA256
 ```
 
-About two minutes. Settings are kept, packages you added are not. If the update is cut off, the loader should reject slot 2 and start stock; this was only simulated.
+`SHA256` is the value from `sha256sums` of the release. Make a backup of the settings first (LuCI, *System, Backup*).
+
+About four minutes. The connection ends at once, and the power LED blinks. Do not cut the power. Settings are kept, packages you added are not.

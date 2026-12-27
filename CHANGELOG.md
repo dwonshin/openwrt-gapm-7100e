@@ -2,13 +2,37 @@
 
 Newest first. All versions are test versions. [한국어](#한국어)
 
+## test-2026-12-27
+
+- **5 GHz no longer uses frames that have not fully arrived.** The chip can announce a frame shortly before it is in memory. The driver noticed that (`failed to check dma status` in the log) but read the frame all the same. Now it waits until the frame is there.
+  - Measured before the fix: 44 of 2.3 million were late, all of them by 2 µs at most. With the fix, on the author's router: no incomplete frame in 1.96 million with a test version, which also delayed frames on purpose, and no error in 1.8 million with the version published here.
+  - If a frame does not come at all within 20 ms, 5 GHz restarts once with the transmitter locked. No device can use it then until you restart the router. This was only seen when it was forced.
+- **5 GHz: 40 MHz is the default width now. Please do not use 80 MHz.** With 80 MHz the receiver can go deaf: the network is on, but no device can join. One cause was found and is handled in the driver, but that was not enough. **An update keeps your old width**, and in the versions before it was 80 MHz. Set it to 40 MHz before the update: LuCI, *Network, Wireless*, edit the 5 GHz network.
+- **USB works.** The port on the router reads and writes USB drives with FAT32. Drives open by themselves: the first partition is at `/mnt/usb/sda1`. exFAT is included but not tested, NTFS is not included. Pulling a drive while it is written was not tried.
+  - The USB driver is loaded about 20 seconds after the start. If the router hangs while loading it, the next start leaves USB off (mark: `/etc/gapm-usb-failed`). Without a place to write the mark, USB is not started.
+- **The buttons work.** Reset: a short press restarts the router, 5 seconds or longer erases all settings (**the long press was not tested**). WPS: switches the access points off and on again. It does not do WPS pairing.
+- **More programs:** `htop`, `iperf3`, `tcpdump`, WireGuard, and the ad blocker `adblock`, which is off at first because it needs much memory. WireGuard and `adblock` were not tried.
+- **Bridge mode survives a lost Wi-Fi connection.** Before, computers in the home network could lose web and SSH access to the router while ping still worked. When the 5 GHz connection drops, the kernel removes the routes to the devices in the home network, and `relayd` does not set them again. `/etc/hotplug.d/iface/99-gapm-relay` now restarts `relayd` at every new connection.
+- Wired driver: the CPU cache is written back and emptied before the hardware gets a buffer (`patches/0007`). Found by reading the code; no failure was seen before.
+- jffs2: an inode was never released after certain renames (`patches/0008`).
+
+**Please read before the update: use `tools/update.sh`, not the web page.** On 2026-12-26 one of the author's updates stopped in the middle. The router then started the stock firmware from slot 1, and OpenWrt had to be written again over the serial console. **The cause is not known.** `tools/update.sh` takes the Wi-Fi drivers out of memory first. The four updates done in this way went well, which proves nothing yet. See [docs/install.md](docs/install.md#updates).
+
+Known problems:
+
+- As a client, the 5 GHz radio sometimes loses the access point for a few seconds in the first minutes after a start. The cause is not known.
+- 5 GHz with 80 MHz, see above.
+- When 5 GHz is switched off and on, the wired network can answer up to about 50 ms late for a moment.
+
+If you installed a test version before and listed `99-gapm-relay` in `/etc/sysupgrade.conf`, the old script is kept. Remove that line before the update.
+
 ## test-2026-12-26b
 
 - **Several LAN ports at once work now.** Before, broadcasts from the router (DHCP answers, ARP, multicast) left through only one LAN port. With a printer in LAN 4 and a phone in LAN 2, the phone got no address. With one cable everything looked fine, so the earlier tests missed it.
   - Cause: the wired driver told the kernel bridge that the switch copies such frames to the other ports. It does not do that for frames from the CPU. Fix: `patches/0005`.
   - Tested on the author's router: LAN 2 and LAN 4 in use together, the device on LAN 2 gets its address from the home router. Other combinations were not tried.
 - Nothing else changed: the root file system is identical to `test-2026-12-26`.
-- Known problem, not fixed: in bridge mode `relayd` once lost its route to one computer. Ping to the router worked, web and SSH did not. `/etc/init.d/relayd restart` helped.
+- Known problem, fixed in `test-2026-12-27`: in bridge mode `relayd` once lost its route to one computer. Ping to the router worked, web and SSH did not. `/etc/init.d/relayd restart` helped.
 
 Update from an earlier test version: copy `…squashfs-sysupgrade.tar` to `/tmp` on the router and run `sysupgrade` with it. Settings stay.
 
@@ -38,13 +62,37 @@ First public version.
 
 ## 한국어
 
+### test-2026-12-27
+
+- **5GHz가 덜 도착한 데이터를 더는 읽지 않습니다.** 칩이 데이터가 메모리에 다 들어가기 조금 전에 "왔다"고 알리는 일이 있습니다. 드라이버는 이것을 알아채고도(로그의 `failed to check dma status`) 그냥 읽었습니다. 이제는 다 올 때까지 기다립니다.
+  - 고치기 전에 재 보니 230만 개 중 44개가 늦었고, 모두 0.000002초 안에 도착했습니다. 고친 뒤 제 공유기에서, 일부러 늦추기도 한 시험용 버전으로 196만 개를 받는 동안 덜 온 데이터는 없었습니다. 여기 올린 버전으로는 180만 개를 받는 동안 오류가 없었습니다.
+  - 데이터가 0.02초 안에 아예 오지 않으면 5GHz를 한 번 다시 시작하고 송신을 잠급니다. 그러면 공유기를 다시 시작할 때까지 5GHz를 쓸 수 없습니다. 일부러 일으켰을 때만 본 일입니다.
+- **5GHz 기본 폭이 40MHz로 바뀌었습니다. 80MHz는 쓰지 마세요.** 80MHz에서는 수신이 먹통이 될 수 있습니다. Wi-Fi는 켜져 있는데 아무 기기도 붙지 못합니다. 원인 하나를 찾아 드라이버에서 처리했지만 그것으로는 모자랐습니다. **업데이트하면 예전 폭이 그대로 남습니다.** 이전 버전의 기본값은 80MHz이니, 업데이트하기 전에 40MHz로 바꾸세요: LuCI의 *네트워크 → 무선*에서 5GHz 네트워크를 편집합니다.
+- **USB가 됩니다.** FAT32로 포맷한 USB 메모리를 읽고 쓸 수 있습니다. 꽂으면 저절로 열리고, 첫 파티션은 `/mnt/usb/sda1`에 있습니다. exFAT은 넣었지만 시험하지 않았고, NTFS는 안 됩니다. 쓰는 도중에 뽑는 것은 시험하지 않았습니다.
+  - USB 드라이버는 켜지고 약 20초 뒤에 올라옵니다. 올리다가 공유기가 멈추면 다음에 켤 때는 USB를 꺼 둡니다(표시 파일: `/etc/gapm-usb-failed`). 표시 파일을 쓸 수 없으면 USB를 켜지 않습니다.
+- **버튼이 됩니다.** 리셋: 짧게 누르면 다시 시작하고, 5초 이상 누르면 설정을 모두 지웁니다(**길게 누르기는 시험하지 않았습니다**). WPS: 공유기의 Wi-Fi(AP)를 껐다 켭니다. WPS 연결 기능은 아닙니다.
+- **프로그램 추가:** `htop`, `iperf3`, `tcpdump`, WireGuard, 광고 차단 `adblock`. `adblock`은 메모리를 많이 써서 꺼 두었습니다. WireGuard와 `adblock`은 써 보지 않았습니다.
+- **브리지 모드에서 Wi-Fi가 끊겼다 붙어도 괜찮습니다.** 이전 버전은 집 안의 컴퓨터에서 공유기에 핑은 되는데 웹과 SSH가 안 되는 일이 있었습니다. 5GHz 연결이 끊기면 커널이 집 안 기기로 가는 경로를 지우는데 `relayd`가 다시 넣지 않았습니다. 이제 `/etc/hotplug.d/iface/99-gapm-relay`가 다시 연결될 때마다 `relayd`를 다시 시작합니다.
+- 유선 드라이버: 하드웨어에 버퍼를 넘기기 전에 CPU 캐시를 비웁니다(`patches/0007`). 코드를 읽다가 찾은 것이고, 이것 때문에 생긴 고장을 본 적은 없습니다.
+- jffs2: 어떤 이름 바꾸기 뒤에 inode 하나가 풀리지 않던 것을 고쳤습니다(`patches/0008`).
+
+**업데이트 전에 꼭 읽어 주세요. 웹 화면 말고 `tools/update.sh`를 쓰세요.** 12월 26일에 제 공유기의 업데이트 한 번이 도중에 멈췄습니다. 공유기는 슬롯 1의 순정 펌웨어로 켜졌고, 시리얼 콘솔을 연결해서 OpenWrt를 다시 썼습니다. **원인은 아직 모릅니다.** `tools/update.sh`는 Wi-Fi 드라이버를 먼저 메모리에서 내립니다. 이 방법으로 한 업데이트 네 번은 잘 됐지만, 그것으로 증명된 것은 아닙니다. [docs/install.md](docs/install.md#updates)
+
+알려진 문제:
+
+- 5GHz를 클라이언트로 쓸 때, 켜지고 처음 몇 분 동안 연결이 몇 초씩 끊기는 일이 가끔 있습니다. 원인은 모릅니다.
+- 5GHz의 80MHz. 위에 적은 대로입니다.
+- 5GHz를 껐다 켤 때 유선 응답이 잠깐 0.05초쯤 늦어질 수 있습니다.
+
+이전 시험판을 쓰면서 `/etc/sysupgrade.conf`에 `99-gapm-relay`를 적어 두었다면 옛 스크립트가 남습니다. 업데이트 전에 그 줄을 지우세요.
+
 ### test-2026-12-26b
 
 - **LAN 포트를 여러 개 함께 써도 됩니다.** 이전 버전은 공유기가 모든 포트로 보내야 할 신호(DHCP 응답, ARP, 멀티캐스트)를 LAN 포트 하나로만 내보냈습니다. LAN 4에 프린터, LAN 2에 휴대폰을 꽂으니 휴대폰이 주소를 받지 못했습니다. 케이블이 하나일 때는 멀쩡해서 앞선 시험에서 놓쳤습니다.
   - 원인: 유선 드라이버가 커널 브리지에 "이런 신호는 스위치가 다른 포트로 복사한다"고 알렸는데, CPU가 보낸 신호는 그렇지 않았습니다. 수정은 `patches/0005`입니다.
   - 제 공유기에서 LAN 2와 LAN 4를 함께 쓰며 확인했습니다. LAN 2의 기기가 집 공유기에서 주소를 받습니다. 다른 조합은 시험하지 않았습니다.
 - 다른 것은 그대로입니다. 루트 파일 시스템이 `test-2026-12-26`과 똑같습니다.
-- 알려진 문제, 아직 고치지 않음: 브리지 모드에서 `relayd`가 컴퓨터 한 대로 가는 경로를 잃은 적이 있습니다. 공유기에 핑은 되는데 웹과 SSH가 안 됐습니다. `/etc/init.d/relayd restart`로 풀렸습니다.
+- 알려진 문제, `test-2026-12-27`에서 고침: 브리지 모드에서 `relayd`가 컴퓨터 한 대로 가는 경로를 잃은 적이 있습니다. 공유기에 핑은 되는데 웹과 SSH가 안 됐습니다. `/etc/init.d/relayd restart`로 풀렸습니다.
 
 이전 시험판에서 올리려면 `…squashfs-sysupgrade.tar`를 공유기의 `/tmp`에 복사하고 `sysupgrade`로 설치하세요. 설정은 남습니다.
 

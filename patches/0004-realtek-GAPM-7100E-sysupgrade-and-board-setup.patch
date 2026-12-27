@@ -144,7 +144,7 @@ new file mode 100755
 index 0000000000..416d62312e
 --- /dev/null
 +++ b/target/linux/realtek/rtl8198c/base-files/etc/hotplug.d/iface/99-gapm-relay
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,23 @@
 +#!/bin/sh
 +# Keep the relay bridge on the address the home router really gave us.
 +# relayd answers for network.stabridge.ipaddr; a different value there makes
@@ -157,11 +157,16 @@ index 0000000000..416d62312e
 +network_flush_cache
 +network_get_ipaddr addr wwan
 +[ -n "$addr" ] || exit 0
-+[ "$addr" = "$(uci -q get network.stabridge.ipaddr)" ] && exit 0
 +
-+logger -t gapm-relay "home address is $addr now, moving the bridge to it"
-+uci set network.stabridge.ipaddr="$addr"
-+uci commit network
++if [ "$addr" != "$(uci -q get network.stabridge.ipaddr)" ]; then
++	logger -t gapm-relay "home address is $addr now, moving the bridge to it"
++	uci set network.stabridge.ipaddr="$addr"
++	uci commit network
++fi
++
++# Restart even with the same address: the kernel dropped the host routes when
++# the connection was lost, and relayd does not add them again for hosts it
++# still knows. Their traffic then goes to the home router and breaks.
 +/etc/init.d/relayd restart
 diff --git a/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-board b/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-board
 new file mode 100755
