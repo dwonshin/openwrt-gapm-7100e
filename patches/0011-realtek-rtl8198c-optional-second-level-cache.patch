@@ -1,0 +1,829 @@
+diff --git a/target/linux/realtek/files-6.18/drivers/usb/host/xhci-realtek.c b/target/linux/realtek/files-6.18/drivers/usb/host/xhci-realtek.c
+index b9929edb53..7582ac5268 100644
+--- a/target/linux/realtek/files-6.18/drivers/usb/host/xhci-realtek.c
++++ b/target/linux/realtek/files-6.18/drivers/usb/host/xhci-realtek.c
+@@ -533,8 +533,22 @@ static const struct of_device_id rtxh_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, rtxh_of_match);
+ 
++/*
++ * Halt the controller before a restart or kexec. Without this it could still
++ * write to memory that already belongs to the next kernel. The driver data
++ * is rtxh_dev, so usb_hcd_platform_shutdown() does not fit here.
++ */
++static void rtxh_shutdown(struct platform_device *pdev)
++{
++	struct rtxh_dev *xhdev = platform_get_drvdata(pdev);
++
++	if (xhdev && xhdev->hcd)
++		xhci_shutdown(xhdev->hcd);
++}
++
+ static struct platform_driver rtxh_driver = {
+ 	.probe	= rtxh_probe,
++	.shutdown = rtxh_shutdown,
+ //	.remove	= rtxh_remove,	/* FIXME: missing — no PHY/controller cleanup on unload */
+ 	.driver	= {
+ 		.name = "xhci-realtek",
+diff --git a/target/linux/realtek/patches-6.18/903-mips-order-l1-l2-dma-cache-ops.patch b/target/linux/realtek/patches-6.18/903-mips-order-l1-l2-dma-cache-ops.patch
+new file mode 100644
+index 0000000000..850a97c839
+--- /dev/null
++++ b/target/linux/realtek/patches-6.18/903-mips-order-l1-l2-dma-cache-ops.patch
+@@ -0,0 +1,70 @@
++From: Codex (OpenAI) <noreply@openai.com>
++Date: Sun, 27 Dec 2026 18:44:00 -0500
++Subject: MIPS: Order RTL8198C DMA cache operations between L1 and L2
++
++[Fact] The RTL8198C router normally boots with L2 bypassed. A draft 24
++live test with L2 enabled reported zero scratch-buffer mismatches.
++That test used replacement outer-cache callbacks with a leading SYNC
++and exercised the kernel writeback/invalidate entry point.
++
++[Source] The noninclusive R4K DMA paths perform primary maintenance,
++call the board-cache callback, then issue SYNC. Both paths can write
++back primary lines. The invalidate path can do so when it uses the
++indexed whole-D-cache sweep. If an L1 writeback reaches L2 after the
++matching secondary operation, the final SYNC is too late to make that
++operation cover the writeback.
++
++[Source] Use the existing full SYNC at the start of both native
++secondary callbacks for CONFIG_RTL8198C. Both paths retain the trailing
++SYNC in the caller. A bypassed boot retains the no-op callback table
++and executes zero added instructions per DMA cache operation. Builds
++without CONFIG_RTL8198C compile out the new barriers.
++
++[Assumption] On this 1074Kc, full SYNC completes preceding primary
++maintenance before the secondary CACHE operations execute. The saved
++live test did not establish the native callbacks' behavior or whether
++the barrier is required by this implementation.
++
++Written by Codex (OpenAI, gpt-6.2-sol). Reviewed by Claude (Anthropic,
++Opus 5.6), who added these lines and changed no code. For the
++GAPM-7100E project of Dongwon Shin. Not run with the L2 on yet.
++---
++ arch/mips/mm/sc-mips.c | 9 +++++++++
++ 1 file changed, 9 insertions(+)
++
++diff --git a/arch/mips/mm/sc-mips.c b/arch/mips/mm/sc-mips.c
++index 06ec304..d80a5f2 100644
++--- a/arch/mips/mm/sc-mips.c
+++++ b/arch/mips/mm/sc-mips.c
++@@ -7,6 +7,7 @@
++ #include <linux/sched.h>
++ #include <linux/mm.h>
++ 
+++#include <asm/barrier.h>
++ #include <asm/cpu-type.h>
++ #include <asm/mipsregs.h>
++ #include <asm/bcache.h>
++@@ -26,6 +27,10 @@
++  */
++ static void mips_sc_wback_inv(unsigned long addr, unsigned long size)
++ {
+++	/* Order primary writebacks before secondary maintenance. */
+++	if (IS_ENABLED(CONFIG_RTL8198C))
+++		__sync();
+++
++ 	blast_scache_range(addr, addr + size);
++ }
++ 
++@@ -37,6 +42,10 @@ static void mips_sc_inv(unsigned long addr, unsigned long size)
++ 	unsigned long lsize = cpu_scache_line_size();
++ 	unsigned long almask = ~(lsize - 1);
++ 
+++	/* A full primary invalidate can also write back. */
+++	if (IS_ENABLED(CONFIG_RTL8198C))
+++		__sync();
+++
++ 	cache_op(Hit_Writeback_Inv_SD, addr & almask);
++ 	cache_op(Hit_Writeback_Inv_SD, (addr + size - 1) & almask);
++ 	blast_inv_scache_range(addr, addr + size);
++
++base-commit: 4fc42ea491c83cde74bbd87324d8b1539a1cd526
+diff --git a/target/linux/realtek/patches-6.18/904-mips-kexec-write-back-caches-rtl8198c.patch b/target/linux/realtek/patches-6.18/904-mips-kexec-write-back-caches-rtl8198c.patch
+new file mode 100644
+index 0000000000..c5f5cb07d6
+--- /dev/null
++++ b/target/linux/realtek/patches-6.18/904-mips-kexec-write-back-caches-rtl8198c.patch
+@@ -0,0 +1,63 @@
++From: Claude (Anthropic) <noreply@anthropic.com>
++Date: Sun, 27 Dec 2026 19:15:00 -0500
++Subject: MIPS: kexec: write the caches back before the jump on RTL8198C
++
++kexec copies the new kernel through the data cache and jumps after a SYNC.
++On this CPU instruction fetches do not see the data cache, so part of the new
++image could be missing when it starts.
++
++Version 2: sweep 64 KiB instead of 32. Codex pointed out that the sister
++model GAPM-7100 reports a 64 KiB instruction cache.
++
++Conclusion from the source, not observed: this router has not run kexec.
++
++Written by Claude (Anthropic, Opus 5.6).
++Version 1 reviewed by Codex (OpenAI, gpt-6.2-sol): NO-GO, size too small.
++---
++--- a/arch/mips/kernel/relocate_kernel.S	2026-12-27 19:16:48
+++++ b/arch/mips/kernel/relocate_kernel.S	2026-12-27 19:16:48
++@@ -10,6 +10,7 @@
++ #include <asm/mipsregs.h>
++ #include <asm/stackframe.h>
++ #include <asm/addrspace.h>
+++#include <asm/cacheops.h>
++ #include "machine_kexec.h"
++ 
++ #include <kernel-entry-init.h>
++@@ -94,8 +95,36 @@
++ 	synci		0($0)
++ 	.set pop
++ #else
+++#ifdef CONFIG_RTL8198C
+++	/*
+++	 * The new kernel was written through the data cache. Instruction
+++	 * fetches do not look there, so what has not been evicted yet would
+++	 * be missing. Write everything back, then drop old instructions.
+++	 * 64 KiB covers all ways of the largest first-level caches of this
+++	 * SoC family; on a smaller cache the index wraps and does no harm.
+++	 * The second-level cache is seen by both and needs nothing.
+++	 */
+++	.set push
+++	.set noreorder
+++	lui		t0, 0x8000
+++	lui		t1, 0x8001
+++2:	cache		Index_Writeback_Inv_D, 0(t0)
+++	addiu		t0, t0, 32
+++	bne		t0, t1, 2b
+++	 nop
++ 	sync
+++	lui		t0, 0x8000
+++3:	cache		Index_Invalidate_I, 0(t0)
+++	addiu		t0, t0, 32
+++	bne		t0, t1, 3b
+++	 nop
+++	sync
+++	jr.hb		s1
+++	 nop
+++	.set pop
++ #endif
+++	sync
+++#endif
++ 	/* jump to kexec_start_address */
++ 	j		s1
++ 	END(kexec_relocate_new_kernel)
+diff --git a/target/linux/realtek/patches-6.18/906-mips-rtl8198c-l2-off-before-reset.patch b/target/linux/realtek/patches-6.18/906-mips-rtl8198c-l2-off-before-reset.patch
+new file mode 100644
+index 0000000000..9107c168e2
+--- /dev/null
++++ b/target/linux/realtek/patches-6.18/906-mips-rtl8198c-l2-off-before-reset.patch
+@@ -0,0 +1,166 @@
++From: Claude (Anthropic) <noreply@anthropic.com>
++Date: Sun, 27 Dec 2026 22:10:00 -0500
++Subject: MIPS: RTL8198C: empty and switch off the L2 cache before a reset
++
++With the L2 in use, a restart may hand a switched-on cache with old lines to
++the boot loader, which expects it in bypass. Whether the watchdog reset puts
++it back is not known. Switch it off before. With the L2 in bypass only the
++reset remains.
++
++A hard watchdog reset of a hung kernel does not come through here.
++
++Point raised by Codex (OpenAI, gpt-6.2-sol) in its review of the kexec trial.
++Written by Claude (Anthropic, Opus 5.6) after the L2 code that Codex wrote for
++rt-loader.
++Version 3: watchdog divider 500 instead of 1. Two restarts of draft 29 hung. The
++old code returned after its writes, so that the handler of the watchdog driver
++did the reset with its divider of 500; this one never returns. Found by Claude,
++agreed by Codex. Not yet run on the router.
++Version 2: writes the known bypass value and waits for it, bounded.
++Version 1 reviewed by Codex (OpenAI, gpt-6.2-sol). Compiled, not run yet.
++---
++--- a/arch/mips/generic/Makefile	2026-12-27 22:01:04.594703451 -0500
+++++ b/arch/mips/generic/Makefile	2026-12-27 22:09:53.945871727 -0500
++@@ -14,3 +14,4 @@
++ obj-$(CONFIG_MACH_INGENIC)			+= board-ingenic.o
++ obj-$(CONFIG_VIRT_BOARD_RANCHU)		+= board-ranchu.o
++ obj-$(CONFIG_MACH_REALTEK_RTL)		+= board-realtek.o
+++obj-$(CONFIG_RTL8198C)			+= rtl8198c-reset.o
++--- a/arch/mips/generic/board-realtek.c	2026-12-27 22:01:04.594551463 -0500
+++++ b/arch/mips/generic/board-realtek.c	2026-12-27 22:09:53.945712594 -0500
++@@ -4,6 +4,7 @@
++  */
++ 
++ #include <linux/errno.h>
+++#include <linux/irqflags.h>
++ #include <linux/libfdt.h>
++ #include <linux/memblock.h>
++ #include <linux/printk.h>
++@@ -447,14 +448,17 @@
++ 	soc_info.memory_size = size;
++ }
++ 
+++/* rtl8198c-reset.S */
+++void __noreturn rtl8198c_cache_off_and_reset(void);
+++
++ static void rtl8198c_restart(char *command)
++ {
++ 	/* Same mechanism as the BSP: mask the interrupts and let the
++-	 * watchdog reset the SoC.
+++	 * watchdog reset the SoC. The L2 cache is switched off before.
++ 	 */
+++	local_irq_disable();
++ 	soc_w32(0, 0x3000);		/* GIMR */
++-	soc_w32(1 << 16, 0x3118);	/* CDBR: undivided LX clock */
++-	soc_w32(0, 0x311c);		/* WDTCNR: reset */
+++	rtl8198c_cache_off_and_reset();
++ }
++ 
++ static const struct realtek_soc_data rtl8198c_soc __initconst = {
++--- a/arch/mips/generic/rtl8198c-reset.S	1969-12-31 19:00:00.000000000 -0500
+++++ b/arch/mips/generic/rtl8198c-reset.S	2026-12-27 22:09:53.930276360 -0500
++@@ -0,0 +1,104 @@
+++/* SPDX-License-Identifier: GPL-2.0-only */
+++/*
+++ * RTL8198C: empty the caches, switch the L2 cache off and reset the SoC.
+++ *
+++ * Whether a watchdog reset puts the L2 back into bypass is not documented.
+++ * The boot loader expects it off, so do not leave that to the reset.
+++ *
+++ * The sequence follows the L2 code of the project's rt-loader. Any Config2
+++ * other than the known "on" value is left alone. Called with interrupts off.
+++ */
+++#include <asm/asm.h>
+++#include <asm/regdef.h>
+++
+++#define L2_CONFIG_ON		0x80000547
+++#define L2_CONFIG_BYPASS	0x80001507
+++#define CONFIG_POLLS		1024
+++#define L2_BYTES		0x80000
+++#define L1_COVER		0x10000		/* all ways of the D-cache */
+++#define CACHE_LINE		32
+++#define ERRCTL_WST_SPR		0x30000000
+++
+++#define INDEX_WB_INV_D		0x01
+++#define INDEX_WB_INV_SD		0x03
+++#define HIT_WB_INV_SD		0x17
+++
+++#define CDBR			0x3118		/* clock divider */
+++#define WDTCNR			0x311c		/* watchdog control */
+++
+++	.text
+++	.set	push
+++	.set	noreorder
+++	.set	mips32r2
+++
+++LEAF(rtl8198c_cache_off_and_reset)
+++	mfc0	t5, $16, 2
+++	li	t0, L2_CONFIG_ON
+++	bne	t5, t0, .Lreset
+++	 nop
+++
+++	/* plain index operations, no access to the way select or scratch RAM */
+++	mfc0	t0, $26, 0
+++	li	t1, ~ERRCTL_WST_SPR
+++	and	t0, t0, t1
+++	mtc0	t0, $26, 0
+++	ehb
+++
+++	lui	t0, 0x8000
+++	li	t1, (0x80000000 + L1_COVER)
+++1:	cache	INDEX_WB_INV_D, 0(t0)
+++	addiu	t0, t0, CACHE_LINE
+++	bne	t0, t1, 1b
+++	 nop
+++	sync
+++
+++	/* the rest runs uncached: its own lines have to be in memory first */
+++	bal	2f
+++	 nop
+++2:	addiu	t2, ra, (.Luncached - 2b)
+++	addiu	t1, ra, (.Lend - 2b)
+++	li	t0, -CACHE_LINE
+++	and	t0, t2, t0
+++3:	cache	HIT_WB_INV_SD, 0(t0)
+++	addiu	t0, t0, CACHE_LINE
+++	sltu	t3, t0, t1
+++	bnez	t3, 3b
+++	 nop
+++	sync
+++	lui	t1, 0x2000
+++	or	t2, t2, t1
+++	jr.hb	t2
+++	 nop
+++
+++.Luncached:
+++	lui	t0, 0x8000
+++	li	t1, (0x80000000 + L2_BYTES)
+++4:	cache	INDEX_WB_INV_SD, 0(t0)
+++	addiu	t0, t0, CACHE_LINE
+++	bne	t0, t1, 4b
+++	 nop
+++	sync
+++	li	t0, L2_CONFIG_BYPASS
+++	mtc0	t0, $16, 2
+++	ehb
+++	sync
+++	/* wait until it reads back; reset in any case, nothing better is left */
+++	li	t1, CONFIG_POLLS
+++5:	mfc0	t2, $16, 2
+++	beq	t2, t0, .Lreset
+++	 addiu	t1, t1, -1
+++	bnez	t1, 5b
+++	 nop
+++
+++.Lreset:
+++	/* divider 500 as in rtl819x_wdt.c; with a divider of 1 it does not tick */
+++	lui	t0, 0xb800
+++	lui	t1, 0x01f4
+++	sw	t1, CDBR(t0)
+++	sw	zero, WDTCNR(t0)
+++	sync
+++6:	b	6b
+++	 nop
+++.Lend:
+++	END(rtl8198c_cache_off_and_reset)
+++	.set	pop
+diff --git a/target/linux/realtek/patches-6.18/907-mips-kexec-argv-hardened-usercopy.patch b/target/linux/realtek/patches-6.18/907-mips-kexec-argv-hardened-usercopy.patch
+new file mode 100644
+index 0000000000..dfb501cdc5
+--- /dev/null
++++ b/target/linux/realtek/patches-6.18/907-mips-kexec-argv-hardened-usercopy.patch
+@@ -0,0 +1,61 @@
++From: Claude (Anthropic) <noreply@anthropic.com>
++Date: Sun, 27 Dec 2026 22:10:00 -0500
++Subject: MIPS: kexec: do not panic on a command line, check the argument count
++
++machine_kexec_init_argv() copies the command line with copy_from_user() into
++kexec_argv_buf, which lies in the kernel text. With CONFIG_HARDENED_USERCOPY
++this ends in BUG(). Seen on the GAPM-7100E as a restart during "kexec -l";
++the message itself was not seen, the cause follows from source and addresses.
++Copy to a normal buffer first.
++
++Without a command line kexec_args[0] is the boot loader's a0. On this router
++that is 0x80010000, and machine_kexec_print_args() took it as a count. Print
++strings only for a count that can be one.
++
++Second point found by Codex (OpenAI, gpt-6.2-sol). Written by Claude
++(Anthropic, Opus 5.6).
++Version 2: a failed copy leaves no arguments.
++Version 1 reviewed by Codex (OpenAI, gpt-6.2-sol). Compiled, not run yet.
++---
++--- a/arch/mips/kernel/machine_kexec.c	2026-12-27 22:01:04.591007487 -0500
+++++ b/arch/mips/kernel/machine_kexec.c	2026-12-27 22:09:53.946024016 -0500
++@@ -38,6 +38,13 @@
++ 	pr_info("kexec_args[2] (env ): %p\n", (void *)kexec_args[2]);
++ 	pr_info("kexec_args[3] (desc): %p\n", (void *)kexec_args[3]);
++ 
+++	/*
+++	 * Without a command line kexec_args[0] is what the boot loader left in
+++	 * a0, which need not be a count.
+++	 */
+++	if (argc > KEXEC_MAX_ARGC)
+++		return;
+++
++ 	for (i = 0; i < argc; i++) {
++ 		pr_info("kexec_argv[%d] = %p, %s\n",
++ 				i, kexec_argv[i], kexec_argv[i]);
++@@ -46,6 +53,8 @@
++ 
++ static void machine_kexec_init_argv(struct kimage *image)
++ {
+++	/* kexec_argv_buf is kernel text, hardened usercopy forbids it as a target */
+++	static char cmdline[KEXEC_COMMAND_LINE_SIZE];
++ 	void __user *buf = NULL;
++ 	size_t bufsz;
++ 	size_t size;
++@@ -76,10 +85,14 @@
++ 		pr_warn("kexec command line truncated to %zd bytes\n", size);
++ 
++ 	/* Copy to kernel space */
++-	if (copy_from_user(kexec_argv_buf, buf, size))
+++	memset(cmdline, 0, sizeof(cmdline));
+++	if (copy_from_user(cmdline, buf, size)) {
++ 		pr_warn("kexec command line copy to kernel space failed\n");
+++		size = 1;
+++	}
++ 
++-	kexec_argv_buf[size - 1] = 0;
+++	cmdline[size - 1] = 0;
+++	memcpy(kexec_argv_buf, cmdline, sizeof(cmdline));
++ }
++ 
++ static void machine_kexec_parse_argv(struct kimage *image)
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/init.d/l2-cache b/target/linux/realtek/rtl8198c/base-files/etc/init.d/l2-cache
+new file mode 100755
+index 0000000000..31fd1baefb
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/init.d/l2-cache
+@@ -0,0 +1,9 @@
++#!/bin/sh /etc/rc.common
++# before S10boot, which loads the Wi-Fi and USB drivers
++START=05
++# late, but before the log and the file systems go
++STOP=88
++boot() { /usr/sbin/l2-cache start; }
++start() { :; }
++# only a real shutdown or restart, not "service l2-cache stop"
++shutdown() { /usr/sbin/l2-cache leave; }
+diff --git a/target/linux/realtek/rtl8198c/base-files/usr/lib/l2-cache/head.elf b/target/linux/realtek/rtl8198c/base-files/usr/lib/l2-cache/head.elf
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc95581d299848af40cf42a405ffaa6cf9c3895a
+GIT binary patch
+literal 23308
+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
+SOdhY{3m9r5;BKcM`1~K^OE+c!
+
+literal 0
+HcmV?d00001
+
+diff --git a/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache b/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache
+new file mode 100755
+index 0000000000..acb0c8f50e
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache
+@@ -0,0 +1,167 @@
++#!/bin/sh
++# Start the kernel from flash once more by kexec, with the L2 cache on.
++# Written with AI assistance: code by Claude (Anthropic, Opus 5.6) and Codex (OpenAI, gpt-6.2-sol).
++#
++#   l2-cache on | off     use the cache from the next start on, or not
++#   l2-cache status
++#   l2-cache start        called early at every start, before the Wi-Fi drivers
++#   l2-cache good         after an hour with the cache on, wait for a ping reply
++#   l2-cache leave        called at a planned restart: this start does not count
++#
++# The flash always starts with the cache off. "tries" clears after an hour
++# with the cache on and a ping reply. A planned restart or shutdown takes its
++# own start back, a hang, crash or power cut does not. After 3 unconfirmed attempts, or when
++# the count cannot be read, the cache stays off until "l2-cache on" is given again.
++# "on" holds the checksum of the kernel it was given for: after an update the
++# cache is off until someone switches it on for the new kernel.
++D=/etc/l2-cache
++HEAD=/usr/lib/l2-cache/head.elf		# ELF header and loader, see make-l2-head.sh
++ROOM=3145728				# kernel space that the loader was linked for
++SKIP=16788				# in flash: 16 bytes of header, loader of 0x4184
++IMG=/tmp/l2.elf
++LIMIT=3
++
++say() { echo "l2-cache: $*"; echo "l2-cache: $*" > /dev/kmsg; }
++no() { rm -f $IMG; say "$*, going on without the cache"; exit 0; }
++active() { [ "$(cat /sys/devices/system/cpu/cpu0/cache/index*/level | sort -n | tail -n 1)" = 2 ]; }
++hex() { hexdump -v -e '1/1 "%02x"'; }
++
++tries() {
++	local n
++	n=$(cat $D/tries 2>/dev/null)
++	case "$n" in [0-9]) echo "$n";; *) echo $LIMIT;; esac
++}
++
++# replace the count in one step and read it back from flash
++count() {
++	echo "$1" > $D/tries.new && sync && mv $D/tries.new $D/tries && sync || return 1
++	echo 3 > /proc/sys/vm/drop_caches
++	[ "$(cat $D/tries)" = "$1" ]
++}
++
++reachable() {
++	local config relay members uplink device gateway peer bridged=
++
++	config=$(uci -q -X show network) || return 1
++	for relay in $(echo "$config" | sed -n "s/^network\.\([^.]*\)\.proto='relay'$/\1/p"); do
++		members=$(uci -q get "network.$relay.network")
++		case " $members " in *" lan "*) ;; *) continue;; esac
++		bridged=1
++		# In relay mode the home router is on the DHCP uplink.
++		for uplink in $members; do
++			[ "$uplink" != lan ] && [ "$(uci -q get "network.$uplink.proto")" = dhcp ] || continue
++			device=$(ubus call "network.interface.$uplink" status | jsonfilter -e '@.l3_device')
++			[ -n "$device" ] || continue
++			for gateway in $(ip -4 route show dev "$device" |
++				awk '$1 == "default" && $2 == "via" && !seen[$3]++ { print $3 }'); do
++				ping -I "$device" -c 1 -w 3 "$gateway" > /dev/null 2>&1 && return 0
++			done
++		done
++	done
++	[ -z "$bridged" ] || return 1
++
++	# Router mode can confirm connectivity with any resolved LAN peer.
++	for peer in $(ip neigh show dev br-lan |
++		awk '/ lladdr / && $NF ~ /^(REACHABLE|STALE|DELAY|PROBE|PERMANENT)$/ { print $1 }'); do
++		ping -I br-lan -c 1 -w 3 "$peer" > /dev/null 2>&1 && return 0
++	done
++	return 1
++}
++
++# the compressed kernel in flash: sets m (device) and size, or fails
++kernel() {
++	local l
++	m=$(sed -n 's/^mtd\([0-9]*\): 00300000 00010000 "kernel"$/\1/p' /proc/mtd)
++	case "$m" in ''|*[!0-9]*) return 1;; esac
++	m=/dev/mtd${m}ro
++	[ -c $m ] && [ "$(head -c 4 $m)" = cr6c ] || return 1
++	l=$(head -c 16 $m | tail -c 4 | hex)
++	[ ${#l} = 8 ] || return 1
++	size=$((0x$l + 16 - SKIP))
++	[ $size -gt 1000000 ] && [ $size -le $((ROOM - SKIP)) ] || return 1
++	[ "$(head -c $((SKIP + 1)) $m | tail -c 1 | hex)" = 6e ]
++}
++payload() { tail -c +$((SKIP + 1)) $m | head -c $size; }
++sum() { sha256sum | cut -d' ' -f1; }
++
++# back to normal after a step that failed; the network starts later anyway
++undo() {
++	[ "$(cat /sys/kernel/kexec_loaded)" = 0 ] || kexec -u
++	mount -o remount,rw /overlay
++	ubus call system watchdog '{"timeout":30,"frequency":5}' > /dev/null
++	[ -z "$bomb" ] || kill $bomb
++	no "$*"
++}
++
++start() {
++	local m n size i w bomb
++
++	if active; then
++		say "on, unconfirmed starts: $(tries) of $LIMIT"
++		(sleep 3600; exec "$0" good) > /dev/null 2>&1 < /dev/null &
++		exit 0
++	fi
++	[ -e $D/on ] || exit 0
++	n=$(tries)
++	[ "$n" -lt $LIMIT ] || no "$n starts with the cache failed"
++	grep -q ' /overlay jffs2 rw' /proc/mounts || no "no place for the count"
++	[ "$(cut -d. -f1 /proc/uptime)" -lt 300 ] || no "not an early start"
++	# xhci_hcd alone is loaded before init and touches no hardware
++	grep -v '^xhci_hcd[[:space:]]' /proc/modules |
++		grep -qE '^(rtw88|rtl8192ee|rtl_pci|rtlwifi|xhci|ehci|ohci)' && no "drivers are loaded already"
++	[ "$(cat /sys/module/gapm_nor/parameters/slot2_write 2>/dev/null)" = N ] || no "flash driver is not locked"
++	pgrep sysupgrade > /dev/null && no "an update is running"
++	[ "$(cat /sys/kernel/kexec_loaded)" = 0 ] || no "something is loaded already"
++
++	# counted first: even a hang while reading the flash uses up an attempt
++	count $((n + 1)) || no "count not written"
++
++	kernel || no "no usable kernel in flash"
++	[ "$(payload | sum)" = "$(cat $D/on)" ] || no "not switched on for this kernel"
++
++	# image: loader, the compressed kernel from flash, zeros up to ROOM
++	{ cat $HEAD && payload && head -c $((ROOM - size)) /dev/zero; } > $IMG || no "image not written"
++	i=$(wc -c < $HEAD)
++	[ "$(wc -c < $IMG)" = $((i + ROOM)) ] && [ "$(head -c $i $IMG | sum)" = "$(sum < $HEAD)" ] &&
++		[ "$(tail -c +$((i + 1)) $IMG | head -c $size | sum)" = "$(cat $D/on)" ] || no "image is damaged"
++	timeout 20 kexec -l $IMG || undo "loading failed"
++	rm -f $IMG
++	[ "$(cat /sys/kernel/kexec_loaded)" = 1 ] || undo "nothing loaded"
++
++	# from here on a hang ends in a restart: by the timer, or by the watchdog
++	(sleep 60; reboot -n -f) & bomb=$!
++	w=$(ubus call system watchdog '{"timeout":85,"frequency":5}')
++	echo "$w" | grep -q '"status": "running"' && echo "$w" | grep -q '"timeout": 85,' &&
++		echo "$w" | grep -q '"frequency": 5,' || undo "watchdog refused"
++	for i in /sys/class/net/eth*; do timeout 10 ip link set "${i##*/}" down || undo "${i##*/} is busy"; done
++	timeout 10 sync || undo "sync failed"
++	timeout 10 mount -o remount,ro /overlay && grep -qE ' /overlay jffs2 ro[, ]' /proc/mounts || undo "overlay is busy"
++	say "starting again with the cache on"
++	kexec -x -y -e
++	undo "the jump failed"
++}
++
++case "$1" in
++start) start;;
++good)
++	active || exit 1
++	until ubus call network.interface.lan status | grep -q '"up": true' && reachable; do
++		sleep 60
++	done
++	count 0 && say "an hour with the cache on and a ping reply, count cleared";;
++leave)
++	active && [ -e $D/on ] && [ ! -e /tmp/l2-cache.left ] || exit 0
++	n=$(cat $D/tries 2>/dev/null)
++	case "$n" in [1-9]) ;; *) exit 0;; esac
++	count $((n - 1)) && touch /tmp/l2-cache.left && say "planned restart, not counted";;
++on)
++	kernel || { echo "no usable kernel in flash"; exit 1; }
++	mkdir -p $D && count 0 && payload | sum > $D/on && sync && [ "$(payload | sum)" = "$(cat $D/on)" ] &&
++		echo "on from the next start" || { rm -f $D/on; echo "failed, stays off"; exit 1; };;
++off) rm -f $D/on; echo "off from the next start";;
++status)
++	active && echo "cache: on" || echo "cache: off"
++	[ -e $D/on ] && echo "wanted: on" || echo "wanted: off"
++	[ ! -e $D/on ] || echo "unconfirmed starts: $(tries) of $LIMIT";;
++*) sed -n '5,11p' "$0"; exit 1;;
++esac

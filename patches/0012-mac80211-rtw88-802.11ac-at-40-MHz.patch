@@ -1,0 +1,422 @@
+diff --git a/package/kernel/mac80211/patches/rtl/112-rtw88-8814a-20mhz-first-after-power-on.patch b/package/kernel/mac80211/patches/rtl/112-rtw88-8814a-20mhz-first-after-power-on.patch
+index 3034563d09..20cdd221c5 100644
+--- a/package/kernel/mac80211/patches/rtl/112-rtw88-8814a-20mhz-first-after-power-on.patch
++++ b/package/kernel/mac80211/patches/rtl/112-rtw88-8814a-20mhz-first-after-power-on.patch
+@@ -5,26 +5,23 @@ the receiver counts every signal as a false alarm and decodes nothing. When
+ the chip is set to 20 MHz first and then to 80 MHz, it works. The registers
+ are the same in both cases, so the order matters.
+ 
+-A station scans with 20 MHz first and is not affected. An access point gets
+-its final width with the first set_channel().
+-
+-This is not enough: with this patch the receiver went deaf again later when
+-80 MHz was the saved width. Use 40 MHz on this board.
++This helps an access point, which gets its final width with the first
++set_channel(). It does not cure all cases: later 80 MHz starts were deaf by
++chance as access point and as station.
+ 
+ Assisted-by: Claude (Anthropic)
+ 
+ ---
+ --- a/drivers/net/wireless/realtek/rtw88/rtw8814a.c
+ +++ b/drivers/net/wireless/realtek/rtw88/rtw8814a.c
+-@@ -1259,8 +1259,25 @@
++@@ -1259,8 +1259,24 @@
+  
+  	if (new_band != old_band ||
+  	    new_band != rtwdev->hal.programmed_band_type) {
+ -		rtw8814a_switch_band(rtwdev, new_band, bw);
+ +		/* After power-on the chip must be set to 20 MHz before it goes
+ +		 * to 80 MHz. Set to 80 MHz at once, it hears nothing but false
+-+		 * alarms. A station scans first and so never meets this, an
+-+		 * access point does.
+++		 * alarms. This does not cure every deaf start at 80 MHz.
+ +		 */
+ +		rtw8814a_switch_band(rtwdev, new_band, RTW_CHANNEL_WIDTH_20);
+  		rtwdev->hal.programmed_band_type = new_band;
+diff --git a/package/kernel/mac80211/patches/rtl/113-rtw88-8814a-wait-for-the-rx-descriptor.patch b/package/kernel/mac80211/patches/rtl/113-rtw88-8814a-wait-for-the-rx-descriptor.patch
+index 090beb8015..f026c104e2 100644
+--- a/package/kernel/mac80211/patches/rtl/113-rtw88-8814a-wait-for-the-rx-descriptor.patch
++++ b/package/kernel/mac80211/patches/rtl/113-rtw88-8814a-wait-for-the-rx-descriptor.patch
+@@ -20,9 +20,7 @@ the device was stopped in the meantime.
+ RX stays masked while the NAPI owns the ring and after a stall. Set up the
+ ring only while RX DMA is off, switch a device off that was left on, free all
+ descriptors then, and pass an error on. End a restart also when the device is
+-stopped during it, and do not arm the transmitter while one is going on.
+-
+-Count every descriptor for the NAPI budget, also those which are not
++stopped during it, and do not arm the transmitter while one is going on. Count every descriptor for the NAPI budget, also those which are not
+ delivered. Ignore an index beyond the ring. Free the interrupt before the
+ registers are unmapped.
+ 
+diff --git a/package/kernel/mac80211/patches/rtl/140-mac80211-sta-vht-40mhz.patch b/package/kernel/mac80211/patches/rtl/140-mac80211-sta-vht-40mhz.patch
+new file mode 100644
+index 0000000000..6f9702d64e
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/140-mac80211-sta-vht-40mhz.patch
+@@ -0,0 +1,279 @@
++Subject: [PATCH] wifi: mac80211: let a station use VHT at 40 MHz
++
++A station on an 80 MHz access point falls back to HT when its driver cannot
++use 80 MHz. With the new hardware flag it stays with VHT, tunes to 40 MHz and
++asks for that width by Operating Mode Notification in the (re)association
++request. An access point that does not list the notification gets HT.
++
++Assisted-by: Codex (OpenAI, gpt-6.2-sol), Claude (Anthropic, Opus 5.6)
++
++---
++--- a/include/net/mac80211.h
+++++ b/include/net/mac80211.h
++@@ -3198,5 +3198,7 @@
++ 	IEEE80211_HW_DEFERRED_AIRTIME_REPORT,
++ 	IEEE80211_HW_AP_REMOVAL_BEACON_HOLD,
+++	/* limit 5 GHz VHT to 40 MHz, tell the AP when (re)associating */
+++	IEEE80211_HW_STA_VHT_40MHZ,
++ 
++ 	/* keep last, obviously */
++ 	NUM_IEEE80211_HW_FLAGS
++--- a/net/mac80211/debugfs.c
+++++ b/net/mac80211/debugfs.c
++@@ -486,4 +486,5 @@
++ 	FLAG(DEFERRED_AIRTIME_REPORT),
++ 	FLAG(AP_REMOVAL_BEACON_HOLD),
+++	FLAG(STA_VHT_40MHZ),
++ #undef FLAG
++ };
++--- a/net/mac80211/mlme.c
+++++ b/net/mac80211/mlme.c
++@@ -1183,6 +1183,8 @@
++ 	const struct cfg80211_bss_ies *ies = rcu_dereference(cbss->ies);
++ 	struct ieee80211_bss *bss = (void *)cbss->priv;
++ 	struct ieee80211_channel *channel = cbss->channel;
+++	bool vht_40mhz = channel->band == NL80211_BAND_5GHZ &&
+++		ieee80211_hw_check(&sdata->local->hw, STA_VHT_40MHZ);
++ 	/*
++ 	 * This is for parsing a beacon or probe response here, but it's
++ 	 * using the *BSS* elements which are synthetic for multi-BSSID,
++@@ -1334,6 +1336,14 @@
++ 
++ 	ieee80211_set_chanreq_ap(sdata, chanreq, conn, ap_chandef);
++ 
+++	if (vht_40mhz && conn->mode == IEEE80211_CONN_MODE_VHT) {
+++		/* Keep the AP's operation intact and narrow only our channel. */
+++		while (conn->bw_limit <
+++		       ieee80211_min_bw_limit_from_chandef(&chanreq->oper))
+++			ieee80211_chandef_downgrade(&chanreq->oper, NULL);
+++		conn->bw_limit = ieee80211_min_bw_limit_from_chandef(&chanreq->oper);
+++	}
+++
++ 	while (!ieee80211_chandef_usable(sdata, &chanreq->oper,
++ 					 IEEE80211_CHAN_DISABLED)) {
++ 		if (chanreq->oper.width == NL80211_CHAN_WIDTH_20_NOHT) {
++@@ -1370,7 +1380,9 @@
++ 				     IEEE80211_CHAN_NO_UHR))
++ 		conn->mode = IEEE80211_CONN_MODE_EHT;
++ 
++-	if (chanreq->oper.width != ap_chandef->width || ap_mode != conn->mode)
+++	if ((chanreq->oper.width != ap_chandef->width &&
+++	     !(vht_40mhz && conn->mode == IEEE80211_CONN_MODE_VHT)) ||
+++	    ap_mode != conn->mode)
++ 		link_id_info(sdata, link_id,
++ 			     "regulatory prevented using AP config, downgraded\n");
++ 
++@@ -1424,6 +1436,15 @@
++ 			     "required bandwidth not supported, disabling EHT\n");
++ 	}
++ 
+++	/* An AP that cannot be told our width would send 80 MHz: use HT. */
+++	if (vht_40mhz && conn->mode == IEEE80211_CONN_MODE_VHT &&
+++	    (elems->ext_capab_len < 8 ||
+++	     !(elems->ext_capab[7] & WLAN_EXT_CAPA8_OPMODE_NOTIF))) {
+++		conn->mode = IEEE80211_CONN_MODE_HT;
+++		link_id_info(sdata, link_id,
+++			     "AP lacks Operating Mode Notification, disabling VHT\n");
+++	}
+++
++ 	/* the mode can only decrease, so this must terminate */
++ 	if (ap_mode != conn->mode) {
++ 		kfree(elems);
++@@ -1751,7 +1772,11 @@
++ 		  chanreq.oper.center_freq1, chanreq.oper.freq1_offset,
++ 		  chanreq.oper.center_freq2);
++ 
++-	if (!cfg80211_chandef_valid(&chanreq.oper)) {
+++	if (!cfg80211_chandef_valid(&chanreq.oper) ||
+++	    (ap_mode == IEEE80211_CONN_MODE_VHT &&
+++	     ieee80211_hw_check(&sdata->local->hw, STA_VHT_40MHZ) &&
+++	     !ieee80211_chandef_usable(sdata, &chanreq.oper,
+++				      IEEE80211_CHAN_DISABLED))) {
++ 		sdata_info(sdata,
++ 			   "AP %pM changed caps/bw in %s in a way we can't support - disconnect\n",
++ 			   link->u.mgd.bssid, frame);
++@@ -1891,7 +1916,8 @@
++ 				 struct sk_buff *skb,
++ 				 struct ieee80211_supported_band *sband,
++ 				 struct ieee80211_vht_cap *ap_vht_cap,
++-				 const struct ieee80211_conn_settings *conn)
+++				 const struct ieee80211_conn_settings *conn,
+++				 bool vht_40mhz)
++ {
++ 	struct ieee80211_local *local = sdata->local;
++ 	u8 *pos;
++@@ -1911,6 +1937,14 @@
++ 	if (conn->bw_limit <= IEEE80211_CONN_BW_LIMIT_80) {
++ 		cap &= ~IEEE80211_VHT_CAP_SHORT_GI_160;
++ 		cap &= ~IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK;
+++	}
+++
+++	if (vht_40mhz) {
+++		cap &= ~(IEEE80211_VHT_CAP_SHORT_GI_80 |
+++			 IEEE80211_VHT_CAP_EXT_NSS_BW_MASK);
+++		/* An unspecified maximum rate leaves the MCS maps authoritative. */
+++		vht_cap.vht_mcs.rx_highest = 0;
+++		vht_cap.vht_mcs.tx_highest = 0;
++ 	}
++ 
++ 	/*
++@@ -1963,6 +1997,26 @@
++ 	/* reserve and fill IE */
++ 	pos = skb_put(skb, sizeof(struct ieee80211_vht_cap) + 2);
++ 	ieee80211_ie_build_vht_cap(pos, &vht_cap, cap);
+++
+++	if (vht_40mhz) {
+++		u16 rx_mcs = le16_to_cpu(vht_cap.vht_mcs.rx_mcs_map);
+++		u8 opmode, nss;
+++
+++		for (nss = 8; nss > 1; nss--)
+++			if (((rx_mcs >> (2 * (nss - 1))) & 3) !=
+++			    IEEE80211_VHT_MCS_NOT_SUPPORTED)
+++				break;
+++
+++		opmode = conn->bw_limit == IEEE80211_CONN_BW_LIMIT_40 ?
+++			 IEEE80211_OPMODE_NOTIF_CHANWIDTH_40MHZ :
+++			 IEEE80211_OPMODE_NOTIF_CHANWIDTH_20MHZ;
+++		opmode |= u8_encode_bits(nss - 1,
+++					 IEEE80211_OPMODE_NOTIF_RX_NSS_MASK);
+++		pos = skb_put(skb, 3);
+++		*pos++ = WLAN_EID_OPMODE_NOTIF;
+++		*pos++ = 1;
+++		*pos = opmode;
+++	}
++ 
++ 	return mu_mimo_owner;
++ }
++@@ -2054,7 +2108,7 @@
++ static size_t ieee80211_add_before_vht_elems(struct sk_buff *skb,
++ 					     const u8 *elems,
++ 					     size_t elems_len,
++-					     size_t offset)
+++					     size_t offset, bool opmode)
++ {
++ 	static const u8 before_vht[] = {
++ 		/*
++@@ -2068,17 +2122,46 @@
++ 		WLAN_EID_INTERWORKING,
++ 		/* 60 GHz (Multi-band, DMG, MMS) can't happen */
++ 	};
++-	size_t noffset;
++-
++-	if (!elems_len)
++-		return offset;
+++	size_t noffset = offset;
++ 
++ 	/* RIC already taken care of in ieee80211_add_before_ht_elems() */
++-	noffset = ieee80211_ie_split(elems, elems_len,
++-				     before_vht, ARRAY_SIZE(before_vht),
++-				     offset);
++-	skb_put_data(skb, elems + offset, noffset - offset);
++-
+++	if (elems_len)
+++		noffset = ieee80211_ie_split(elems, elems_len, before_vht,
+++					     ARRAY_SIZE(before_vht), offset);
+++
+++	if (opmode) {
+++		const struct element *ext = NULL;
+++		size_t split = offset, len = 8;
+++		u8 *pos;
+++
+++		if (noffset > offset) {
+++			ext = cfg80211_find_elem(WLAN_EID_EXT_CAPABILITY,
+++						 elems + offset, noffset - offset);
+++			if (ext)
+++				split = (const u8 *)ext - elems;
+++			else
+++				split = ieee80211_ie_split(elems, noffset,
+++							   before_vht, 1, offset);
+++		}
+++
+++		if (split > offset)
+++			skb_put_data(skb, elems + offset, split - offset);
+++		offset = split;
+++
+++		if (ext)
+++			len = max_t(size_t, len, ext->datalen);
+++		pos = skb_put_zero(skb, 2 + len);
+++		pos[0] = WLAN_EID_EXT_CAPABILITY;
+++		pos[1] = len;
+++		if (ext) {
+++			memcpy(pos + 2, ext->data, ext->datalen);
+++			offset += 2 + ext->datalen;
+++		}
+++		pos[2 + 7] |= WLAN_EXT_CAPA8_OPMODE_NOTIF;
+++	}
+++
+++	if (noffset > offset)
+++		skb_put_data(skb, elems + offset, noffset - offset);
++ 	return noffset;
++ }
++ 
++@@ -2164,6 +2247,9 @@
++ 	enum nl80211_iftype iftype = ieee80211_vif_type_p2p(&sdata->vif);
++ 	struct cfg80211_bss *cbss = assoc_data->link[link_id].bss;
++ 	struct ieee80211_channel *chan = cbss->channel;
+++	bool vht_40mhz = chan->band == NL80211_BAND_5GHZ &&
+++		assoc_data->link[link_id].conn.mode == IEEE80211_CONN_MODE_VHT &&
+++		ieee80211_hw_check(&sdata->local->hw, STA_VHT_40MHZ);
++ 	const struct ieee80211_sband_iftype_data *iftd;
++ 	struct ieee80211_local *local = sdata->local;
++ 	struct ieee80211_supported_band *sband;
++@@ -2273,7 +2359,7 @@
++ 	/* if present, add any custom IEs that go before VHT */
++ 	offset = ieee80211_add_before_vht_elems(skb, extra_elems,
++ 						extra_elems_len,
++-						offset);
+++						offset, vht_40mhz);
++ 
++ 	if (sband->band != NL80211_BAND_6GHZ &&
++ 	    assoc_data->link[link_id].conn.mode >= IEEE80211_CONN_MODE_VHT &&
++@@ -2281,7 +2367,8 @@
++ 		bool mu_mimo_owner =
++ 			ieee80211_add_vht_ie(sdata, skb, sband,
++ 					     &assoc_data->link[link_id].ap_vht_cap,
++-					     &assoc_data->link[link_id].conn);
+++					     &assoc_data->link[link_id].conn,
+++					     vht_40mhz);
++ 
++ 		if (link)
++ 			link->conf->mu_mimo_owner = mu_mimo_owner;
++@@ -2660,6 +2747,13 @@
++ 
++ 	if (WARN_ON(!assoc_data->link[assoc_data->assoc_link_id].bss))
++ 		return -EINVAL;
+++
+++	if (ieee80211_hw_check(&local->hw, STA_VHT_40MHZ)) {
+++		if (cfg80211_find_ie(WLAN_EID_OPMODE_NOTIF, assoc_data->ie,
+++				    assoc_data->ie_len))
+++			return -EINVAL;
+++		size += (2 + 8) + (2 + 1); /* Extended Capabilities and OMN */
+++	}
++ 
++ 	skb = alloc_skb(size, GFP_KERNEL);
++ 	if (!skb)
++@@ -7020,6 +7117,11 @@
++ 			goto out;
++ 		}
++ 
+++		if (ieee80211_hw_check(&sdata->local->hw, STA_VHT_40MHZ)) {
+++			conn->mode = IEEE80211_CONN_MODE_VHT;
+++			goto out;
+++		}
+++
++ 		/* Allow VHT if at least one channel on the sband supports 80 MHz */
++ 		for (i = 0; i < sband->n_channels; i++) {
++ 			if (sband->channels[i].flags & (IEEE80211_CHAN_DISABLED |
++--- a/net/mac80211/vht.c
+++++ b/net/mac80211/vht.c
++@@ -137,7 +137,9 @@
++ 	if (WARN_ON_ONCE(sdata->vif.type == NL80211_IFTYPE_NAN_DATA))
++ 		return;
++ 
++-	if (sband) {
+++	if (sband &&
+++	    !(sband->band == NL80211_BAND_5GHZ &&
+++	      ieee80211_hw_check(&sdata->local->hw, STA_VHT_40MHZ))) {
++ 		/* Allow VHT if at least one channel on the sband supports 80 MHz */
++ 		bool have_80mhz = false;
++ 
+diff --git a/package/kernel/mac80211/patches/rtl/141-rtw88-gapm-7100e-vht-40mhz.patch b/package/kernel/mac80211/patches/rtl/141-rtw88-gapm-7100e-vht-40mhz.patch
+new file mode 100644
+index 0000000000..96b7dee009
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/141-rtw88-gapm-7100e-vht-40mhz.patch
+@@ -0,0 +1,80 @@
++Subject: [PATCH] wifi: rtw88: limit the 5 GHz radio of the GAPM-7100E to 40 MHz
++
++At 80 MHz its receiver goes deaf at random starts, at 40 MHz it did not.
++Module parameter gapm_vht40=0 of rtw88_core brings 80 MHz back for tests.
++
++Assisted-by: Codex (OpenAI, gpt-6.2-sol), Claude (Anthropic, Opus 5.6)
++
++---
++--- a/drivers/net/wireless/realtek/rtw88/regd.c
+++++ b/drivers/net/wireless/realtek/rtw88/regd.c
++@@ -2,10 +2,16 @@
++ /* Copyright(c) 2018-2019  Realtek Corporation
++  */
++ 
+++#include <linux/moduleparam.h>
+++#include <linux/of.h>
++ #include "main.h"
++ #include "regd.h"
++ #include "debug.h"
++ #include "phy.h"
+++
+++static bool gapm_vht40 = true;
+++module_param(gapm_vht40, bool, 0644);
+++MODULE_PARM_DESC(gapm_vht40, "Limit GAPM-7100E RTL8814A to VHT40 (at probe)");
++ 
++ #define COUNTRY_REGD_ENT(_alpha2, _regd_2g, _regd_5g) \
++ 	{.alpha2 = (_alpha2), \
++@@ -282,9 +288,10 @@
++ 	struct ieee80211_channel *ch;
++ 	struct rtw_dev *rtwdev = hw->priv;
++ 	struct rtw_efuse *efuse = &rtwdev->efuse;
+++	bool vht_40mhz = ieee80211_hw_check(hw, STA_VHT_40MHZ);
++ 	int i;
++ 
++-	if (efuse->hw_cap.bw & BIT(RTW_CHANNEL_WIDTH_80))
+++	if (!vht_40mhz && efuse->hw_cap.bw & BIT(RTW_CHANNEL_WIDTH_80))
++ 		return;
++ 
++ 	sband = wiphy->bands[NL80211_BAND_2GHZ];
++@@ -294,6 +301,8 @@
++ 	for (i = 0; i < sband->n_channels; i++) {
++ 		ch = &sband->channels[i];
++ 		ch->flags |= IEEE80211_CHAN_NO_80MHZ;
+++		if (vht_40mhz)
+++			ch->orig_flags |= IEEE80211_CHAN_NO_80MHZ;
++ 	}
++ 
++ out_5g:
++@@ -304,6 +313,8 @@
++ 	for (i = 0; i < sband->n_channels; i++) {
++ 		ch = &sband->channels[i];
++ 		ch->flags |= IEEE80211_CHAN_NO_80MHZ;
+++		if (vht_40mhz)
+++			ch->orig_flags |= IEEE80211_CHAN_NO_80MHZ;
++ 	}
++ }
++ 
++@@ -361,6 +372,11 @@
++ 	rtwdev->regd.dfs_region = NL80211_DFS_UNSET;
++ 	rtw_dbg_regd_dump(rtwdev, "regd init state %d: ", rtwdev->regd.state);
++ 
+++	if (READ_ONCE(gapm_vht40) &&
+++	    rtwdev->chip->id == RTW_CHIP_TYPE_8814A &&
+++	    of_machine_is_compatible("mercury,gapm-7100e"))
+++		ieee80211_hw_set(rtwdev->hw, STA_VHT_40MHZ);
+++
++ 	rtw_regd_apply_hw_cap_flags(wiphy);
++ 	return 0;
++ }
++@@ -464,6 +480,10 @@
++ 	struct rtw_hal *hal = &rtwdev->hal;
++ 	struct rtw_regd next_regd = {0};
++ 	bool hdl;
+++
+++	/* A strict driver hint can replace the original channel flags. */
+++	if (ieee80211_hw_check(hw, STA_VHT_40MHZ))
+++		rtw_regd_apply_hw_cap_flags(wiphy);
++ 
++ 	hdl = rtw_regd_state_hdl(rtwdev, &next_regd, request);
++ 	if (!hdl) {

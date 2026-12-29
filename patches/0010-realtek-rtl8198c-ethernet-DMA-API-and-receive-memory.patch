@@ -1,0 +1,2935 @@
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
+index c837adbd9f..8eafb30ea1 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
+@@ -19,6 +19,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/skbuff.h>
+ #include <linux/delay.h>
++#include <linux/dma-mapping.h>
+ #include <linux/slab.h>
+ #include <linux/debugfs.h>
+ #include <linux/of_net.h>
+@@ -149,7 +150,6 @@ struct rtl8198c_l3_block {
+ 
+ struct rtl8198c_l3 {
+ 	bool	enabled;	/* route_offload knob, off by default */
+-	bool	resyncing;	/* FIB dump in progress */
+ 	bool	registered;
+ 	bool	overflow;	/* FIB mirror full: offload nothing */
+ 	struct delayed_work work;
+@@ -209,13 +209,31 @@ struct rtl8198c_l4 {
+ 	struct mutex lock;	/* serialises table access and the mirror */
+ };
+ 
++/* Retain streaming mappings until the matching completion returns OWN. */
++struct rtl8198c_rx_buf {
++	struct sk_buff *skb;
++	dma_addr_t dma;
++};
++
++struct rtl8198c_tx_buf {
++	struct sk_buff *skb;
++	dma_addr_t dma[MAX_SKB_FRAGS + 1];
++	unsigned int len[MAX_SKB_FRAGS + 1];
++	unsigned int mapped;
++};
++
++struct rtl8198c_tx_chain;
++
+ struct rtl8198c_eth {
+ 	struct device *dev;
+ 	int irq;
+ 	struct net_device *netdev[ETH_PORTS];
+ 	u32 port_mask;			/* physical ports that have a netdev */
+ 	struct net_device *napi_dev;	/* first such port; owns the NAPI */
+-	int open_count;			/* open netdevs; the CPU engine runs while > 0 */
++	int open_count;			/* open netdevs, under RTNL */
++	bool ready;			/* all ports registered, under RTNL */
++	bool dma_published;		/* hardware has seen the ring bases */
++	bool dma_running;		/* IRQ and NAPI may service the rings */
+ 	u8 bridge_ports;		/* member ports; STP runs while > 0 */
+ 	spinlock_t tx_lock;		/* serialises tx_head and the shared TX ring */
+ 	struct rtl8198c_vlan vlans[MAX_VLANS];
+@@ -239,21 +257,17 @@ struct rtl8198c_eth {
+ 	u32	*rx_ring;	/* RX_RINGS blocks of RX_RING_SIZE */
+ 	u32	*tx_ring;
+ 	u32	*mbuf_ring;
+-	void	*rx_ring_k0, *tx_ring_k0, *mbuf_ring_k0;
+-
+-	/* pools */
+-	struct pkthdr	*pktHdr_pool;
+-	struct mbuf	*mbuf_pool;
+-	struct mbuf	*sg_mbuf_pool;	/* TX_RINGS*TX_RING_SIZE chains */
+-	void		*sg_mbuf_k0;
+-
+-	/* One skb per RX mbuf, indexed by *mbuf* (not by descriptor slot).
+-	 * The RISC takes its buffer from the linear mbuf ring, writes the
+-	 * frame into m_data and rewrites ph_mbuf to the mbuf it used, so the
+-	 * mbuf index, not the pkthdr slot, identifies the received skb. */
+-	struct sk_buff *rx_skb[RX_RINGS * RX_RING_SIZE];
+-	u16 rx_bufsz;			/* current RX buffer size */
+-	struct sk_buff *tx_skb[TX_RINGS][TX_RING_SIZE];
++	dma_addr_t rx_ring_dma, tx_ring_dma, mbuf_ring_dma;
++
++	/* Coherent descriptors and TX trailers, streaming packet data. */
++	struct pkthdr *pktHdr_pool;
++	struct mbuf *mbuf_pool;
++	struct rtl8198c_tx_chain *tx_chain;
++	dma_addr_t pkthdr_dma, mbuf_dma, tx_chain_dma;
++	struct rtl8198c_rx_buf rx_buf[RX_RINGS * RX_RING_SIZE];
++	struct rtl8198c_tx_buf *tx_buf;
++	unsigned int rx_bad_ring;
++	u16 rx_bufsz;
+ 	int rx_head[RX_RINGS], tx_head[TX_RINGS], tx_tail[TX_RINGS];
+ 	u64 tx_ring_packets[TX_RINGS];
+ 	u64 rx_vlan_tagged;		/* debug: frames the ASIC saw as tagged */
+@@ -262,6 +276,7 @@ struct rtl8198c_eth {
+ 	u64 tx_sg_packets;		/* frames sent as an mbuf chain */
+ 	u64 tx_lin_packets;		/* non-linear frames linearised */
+ 	u64 rx_ring_packets[RX_RINGS];
++	u64 rx_mbuf_own_set[RX_RINGS];	/* observed at packet completion */
+ 	u64 rx_queue_packets[8];
+ 	u8 rx_qmap[8];			/* queue -> RX ring */
+ 
+@@ -289,15 +304,6 @@ static inline void sys_w32(u32 addr, u32 val)
+ { *(volatile u32 *)(addr) = val; }
+ static inline u32 sys_r32(u32 addr)
+ { return *(volatile u32 *)(addr); }
+-static inline void *kseg1(void *k0)
+-{ return (void *)((u32)k0 | UNCACHE_MASK); }
+-static inline void cache_wb(void *addr, int size)
+-{ dma_cache_wback((unsigned long)addr, size); }
+-/* Before the hardware or KSEG1 owns the memory: no line may stay behind, a
+- * dirty one would overwrite the new data and a clean one would hide it. */
+-static inline void cache_wb_inv(void *addr, int size)
+-{ dma_cache_wback_inv((unsigned long)addr, size); }
+-
+ /* ===== Table address encoding =====
+  *
+  * The switch tables compare an IPv4 address as the big-endian 32-bit word
+@@ -325,16 +331,15 @@ void rtl8198c_mcast_debugfs_init(struct rtl8198c_eth *eth);
+ void rtl8198c_dma_debugfs_init(struct rtl8198c_eth *eth);
+ 
+ /* core */
+-void *rtl8198c_uncached_alloc(size_t size, u32 *phys, void **k0_out);
+ void rtl8198c_switch_start(void);
+ 
+ /* phy */
+ int rtl8198c_ethtool_get_link_ksettings(struct net_device *dev, struct ethtool_link_ksettings *cmd);
+ int rtl8198c_ethtool_nway_reset(struct net_device *dev);
+ int rtl8198c_ethtool_set_link_ksettings(struct net_device *dev, const struct ethtool_link_ksettings *cmd);
+-u32 rtl8198c_mdio_read(u32 phy, u32 reg);
++int rtl8198c_mdio_read(u32 phy, u32 reg);
+ u32 rtl8198c_port_phy_id(u32 port);
+-void rtl8198c_mdio_write(u32 phy, u32 reg, u32 val);
++int rtl8198c_mdio_write(u32 phy, u32 reg, u32 val);
+ void rtl8198c_link_update(struct rtl8198c_eth *eth);
+ void rtl8198c_switch_gphy_init(void);
+ 
+@@ -351,9 +356,13 @@ int rtl8198c_l2_fdb_pin(const u8 *mac, u32 fid);
+ int rtl8198c_l2_fdb_del(const u8 *mac, u32 fid);
+ void rtl8198c_netif_table_write(struct rtl8198c_eth *eth, u32 idx, const u8 *mac, u32 vid, u32 mtu, bool route);
+ void rtl8198c_netif_vlan_init(struct rtl8198c_eth *eth, const u8 macs[][ETH_ALEN]);
+-void rtl8198c_switch_l2_init(const u8 macs[][ETH_ALEN]);
+-void rtl8198c_taci_write_entry(u32 taa, const u32 e[8], u32 cmd_bits);
+-void rtl8198c_taci_read_entry(u32 taa, u32 e[8]);
++int rtl8198c_switch_l2_init(const u8 macs[][ETH_ALEN]);
++void rtl8198c_taci_init_begin(void);
++bool rtl8198c_taci_init_end(void);
++void rtl8198c_mdio_init_begin(void);
++bool rtl8198c_mdio_init_end(void);
++int rtl8198c_taci_write_entry(u32 taa, const u32 e[8], u32 cmd_bits);
++int rtl8198c_taci_read_entry(u32 taa, u32 e[8]);
+ void rtl8198c_stp_enable(bool on);
+ void rtl8198c_stp_port_state(u32 port, u32 state);
+ 
+@@ -409,15 +418,11 @@ void rtl8198c_storm_set_rate(u32 percent);
+ /* dma */
+ int rtl8198c_alloc_rings(struct rtl8198c_eth *eth);
+ int rtl8198c_eth_poll(struct napi_struct *napi, int budget);
+-int rtl8198c_refill_rx(struct rtl8198c_eth *eth);
++int rtl8198c_alloc_payloads(struct rtl8198c_eth *eth);
+ irqreturn_t rtl8198c_eth_irq(int irq, void *dev_id);
+ netdev_tx_t rtl8198c_eth_start_xmit(struct sk_buff *skb, struct net_device *dev);
+ void rtl8198c_eth_rings_program(struct rtl8198c_eth *eth);
+-void rtl8198c_eth_rx_bufs_sync(struct rtl8198c_eth *eth);
+-void rtl8198c_eth_rx_restart(struct rtl8198c_eth *eth);
+ void rtl8198c_free_rings(struct rtl8198c_eth *eth);
+-void rtl8198c_free_rx_skbs(struct rtl8198c_eth *eth);
+-void rtl8198c_tx_clean(struct rtl8198c_eth *eth);
+ 
+ /* netdev */
+ extern const struct ethtool_ops rtl8198c_ethtool_ops;
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c
+index ae9028cd53..abd93cff01 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c
+@@ -8,17 +8,6 @@
+ #include "rtl8198c.h"
+ #include <net/switchdev.h>
+ 
+-void *rtl8198c_uncached_alloc(size_t size, u32 *phys, void **k0_out)
+-{
+-	void *k0 = kmalloc(size, GFP_KERNEL);
+-	if (!k0) return NULL;
+-	memset(k0, 0, size);
+-	cache_wb_inv(k0, size);
+-	if (phys) *phys = (u32)(unsigned long)k0 & 0x1FFFFFFF;
+-	if (k0_out) *k0_out = k0;
+-	return kseg1(k0);
+-}
+-
+ /* ===== Switch core reset (clock gate only, no FULL_RST) ===== */
+ static void switch_reset(void)
+ {
+@@ -143,15 +132,8 @@ void rtl8198c_switch_start(void)
+ 	 * when lan un-plugged". */
+ 	sys_w32(0xBB0C0000, sys_r32(0xBB0C0000));
+ 
+-	/* Set descriptor format: TX_PKTHDR_8198C_DEF (bits[9:8]=0) + gather mode.
+-	 * CF_TX_GATHER lets the RISC gather a descriptor chain into one packet,
+-	 * which is what the TX scatter-gather path relies on. */
+-	cpu_w32(CPUICR1, cpu_r32(CPUICR1) & ~CF_PKT_HDR_TYPE_MASK);
+-	cpu_w32(CPUICR1, cpu_r32(CPUICR1) | BIT(6));
+ 	cpu_w32(CPUIISR, cpu_r32(CPUIISR));
+-	cpu_w32(CPUIIMR, cpu_r32(CPUIIMR) & ~(0x3F<<3)); /* clear all RX_DONE_IE */
+ 	cpu_w32(CPUIIMR, RX_DONE_IE_ALL | TX_DONE_IE_ALL | LINK_CHANGE_IE);
+-	sys_w32(SIRR, SIRR_TRXRDY);
+ 	sys_w32(GIMR, sys_r32(GIMR) | BSP_SW_IE);
+ }
+ 
+@@ -374,6 +356,33 @@ static void debugfs_cleanup(struct rtl8198c_eth *eth)
+ 
+ /* ===== [Platform Driver] probe, remove, module init/exit ===== */
+ 
++/* All instances use the same fixed registers. Keep the claim after DMA. */
++static atomic_t eth_claimed = ATOMIC_INIT(0);
++
++static void eth_mask_switch_irq(void)
++{
++	/* Close both gates and read back before joining interrupt handling. */
++	cpu_w32(CPUIIMR, 0);
++	sys_w32(GIMR, sys_r32(GIMR) & ~BSP_SW_IE);
++	sys_r32(GIMR);
++}
++
++static void eth_stop_inherited_dma(struct rtl8198c_eth *eth)
++{
++	if (!(cpu_r32(CPUICR) & (TXCMD | RXCMD)))
++		return;
++
++	/* The loader's network mode can leave the engine on. Its buffers were
++	 * lost when this kernel was started, so refusing to bind protects
++	 * nothing and would only cost the wired ports. Stop it and go on.
++	 * The delay is for best-effort stop, not an idle check. */
++	eth_mask_switch_irq();
++	cpu_w32(CPUICR, 0);
++	cpu_r32(CPUICR);
++	msleep(20);
++	dev_warn(eth->dev, "stopped DMA left on by the previous owner\n");
++}
++
+ /* ===== probe / remove ===== */
+ static int eth_probe(struct platform_device *pdev)
+ {
+@@ -388,8 +397,14 @@ static int eth_probe(struct platform_device *pdev)
+ 
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0) return irq;
+-	eth = kzalloc(sizeof(*eth), GFP_KERNEL);
+-	if (!eth) return -ENOMEM;
++	if (atomic_cmpxchg(&eth_claimed, 0, 1))
++		return -EBUSY;
++	/* The larger software buffer table needs no physical contiguity. */
++	eth = kvzalloc(sizeof(*eth), GFP_KERNEL);
++	if (!eth) {
++		ret = -ENOMEM;
++		goto err_release;
++	}
+ 	eth->dev = &pdev->dev;
+ 	eth->irq = irq;
+ 	eth->mac_filter_enabled = false;
+@@ -413,8 +428,8 @@ static int eth_probe(struct platform_device *pdev)
+ 		of_node_put(ports);
+ 		if (!mask) {
+ 			dev_err(&pdev->dev, "no usable ethernet ports\n");
+-			kfree(eth);
+-			return -EINVAL;
++			ret = -EINVAL;
++			goto err_free;
+ 		}
+ 		eth->port_mask = mask;
+ 	}
+@@ -433,30 +448,52 @@ static int eth_probe(struct platform_device *pdev)
+ 	 * forwarding domain, so it must not follow a port's MAC changes. */
+ 	memcpy(eth->switch_id, base, ETH_ALEN);
+ 
++	/* Read the CPU interface before the clock toggle only if clocked. */
++	if (sys_r32(SYS_CLK_MAG) & CM_ACTIVE_SWCORE)
++		eth_stop_inherited_dma(eth);
++
++	/* The legacy switch address encoding has a 29-bit physical aperture. */
++	ret = dma_set_mask_and_coherent(eth->dev, DMA_BIT_MASK(29));
++	if (ret)
++		goto err_free;
++
+ 	switch_reset();
++	eth_stop_inherited_dma(eth);
++	eth_mask_switch_irq();
+ 	/* Switch core defaults, TRXRDY, PSCR block */
+ 	switch_hard_reset();
+-	rtl8198c_switch_l2_init(macs);
++	/* These initialization scripts must stop after the first failed command. */
++	rtl8198c_taci_init_begin();
++	ret = rtl8198c_switch_l2_init(macs);
++	if (ret)
++		goto err_switch;
+ 	/* BSCR comes out of reset as 0, which would read back as "0%":
+ 	 * seed the 100% default.  Storm control stays off. */
+ 	rtl8198c_storm_set_rate(100);
+ 	/* GPHY workarounds + NCTL calibration */
++	rtl8198c_mdio_init_begin();
+ 	rtl8198c_switch_gphy_init();
+ 	/* N-way restart AFTER GPHY patches (phy_refine enables gigabit DSP path).
+ 	 * Explicitly set PHY 1000BASE-T FD advertisement — the PCRP NwayAbility
+ 	 * bits control the MAC side but the GPHY reg 9 needs an explicit write. */
+ 	{
+-		u32 id, v2;
+-		int pi;
++		u32 id;
++		int pi, v2;
+ 		for (pi = 0; pi < 5; pi++) {
+ 			id = (pi == 0) ? 8 : pi;
+ 			v2 = rtl8198c_mdio_read(id, 9);
+-			rtl8198c_mdio_write(id, 9, v2 | BIT(9));
++			if (v2 < 0 || rtl8198c_mdio_write(id, 9, v2 | BIT(9)))
++				break;
+ 			v2 = rtl8198c_mdio_read(id, 0);
+-			rtl8198c_mdio_write(id, 0, v2 | BIT(9));
++			if (v2 < 0 || rtl8198c_mdio_write(id, 0, v2 | BIT(9)))
++				break;
+ 		}
+ 	}
+ 
++	/* A failed PHY setup must leave the CPU interface unpublished. */
++	if (rtl8198c_mdio_init_end())
++		goto err_switch;
++
+ 	ret = rtl8198c_alloc_rings(eth);
+ 	if (ret) goto err_free;
+ 
+@@ -467,17 +504,10 @@ static int eth_probe(struct platform_device *pdev)
+ 	 * entries to carry the ingress chain range. */
+ 	rtl8198c_l3_netif_init(eth);
+ 	rtl8198c_acl_init(eth);
++	if (rtl8198c_taci_init_end())
++		goto err_switch;
+ 	cpu_w32(CPUIISR, cpu_r32(CPUIISR));
+ 
+-	rtl8198c_switch_start();
+-
+-	dev_info(eth->dev, "rings RX=%px TX=%px CPUICR=0x%08x FFCR=0x%08x\n",
+-		 eth->rx_ring, eth->tx_ring,
+-		 cpu_r32(CPUICR), sys_r32(FFCR));
+-
+-	ret = devm_request_irq(eth->dev, irq, rtl8198c_eth_irq, 0, "rtl8198c-eth", eth);
+-	if (ret) goto err_free;
+-
+ 	for (i = 0; i < ETH_PORTS; i++) {
+ 		if (!(eth->port_mask & BIT(i)))
+ 			continue;
+@@ -530,10 +560,8 @@ static int eth_probe(struct platform_device *pdev)
+ 		 *   unfragmented IPv4 TCP/UDP (see rtl8198c_eth_poll); CSCR itself still
+ 		 *   does not drop corrupt CPU-bound frames.
+ 		 *
+-		 * Scatter-gather (NETIF_F_SG) is enabled: the frag loop in
+-		 *   rtl8198c_eth_start_xmit chains spare mbufs, CF_TX_GATHER is set.
+-		 *   TSO is not: LSO lives in the new-descriptor path this
+-		 *   core does not use. */
++		 * Scatter-gather uses streaming mappings and a backed final mbuf.
++		 * TSO requires the unused new-descriptor engine. */
+ 		netdev->hw_features |= NETIF_F_HW_CSUM | NETIF_F_SG |
+ 				       NETIF_F_HW_VLAN_CTAG_FILTER;
+ 		netdev->features |= NETIF_F_HW_CSUM | NETIF_F_SG |
+@@ -541,58 +569,127 @@ static int eth_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	netif_napi_add_weight(eth->napi_dev, &eth->napi, rtl8198c_eth_poll, 64);
+-	platform_set_drvdata(pdev, eth);
++	/* The device is masked and the handler's NAPI context now exists. */
++	ret = request_irq(irq, rtl8198c_eth_irq, 0, "rtl8198c-eth", eth);
++	if (ret)
++		goto err_napi;
+ 
++	/* Hold RTNL through publication so userspace cannot race an early
++	 * ndo_open after seeing the first port registration notification. */
++	rtnl_lock();
+ 	for (i = 0; i < ETH_PORTS; i++) {
+-		int j;
+-
+ 		if (!eth->netdev[i])
+ 			continue;
+-		ret = register_netdev(eth->netdev[i]);
+-		if (ret) {
+-			for (j = 0; j < i; j++)
+-				if (eth->netdev[j])
+-					unregister_netdev(eth->netdev[j]);
+-			goto err_netdevs;
+-		}
++		ret = register_netdevice(eth->netdev[i]);
++		if (ret)
++			goto err_registered;
+ 	}
+-
+-	debugfs_init(eth);
+ 	rtl8198c_l3_register(eth);
++	platform_set_drvdata(pdev, eth);
++	eth->ready = true;
++	rtnl_unlock();
++	debugfs_init(eth);
+ 	dev_info(eth->dev, "registered %d port(s) IRQ %d\n",
+ 		 hweight32(eth->port_mask), irq);
+ 	return 0;
+ 
+-err_netdevs:
++err_registered:
++	/* No port was allowed to start DMA; detach IRQ and shared NAPI
++	 * before the owner netdev is unregistered. */
++	free_irq(irq, eth);
+ 	netif_napi_del(&eth->napi);
++	while (i--)
++		if (eth->netdev[i])
++			unregister_netdevice(eth->netdev[i]);
++	rtnl_unlock();
++	goto err_netdevs;
++err_napi:
++	netif_napi_del(&eth->napi);
++err_netdevs:
+ 	for (i = 0; i < ETH_PORTS; i++)
+ 		if (eth->netdev[i]) {
+ 			free_percpu(eth->netdev[i]->tstats);
+ 			free_netdev(eth->netdev[i]);
+-			eth->netdev[i] = NULL;
+ 		}
++	goto err_free;
++err_switch:
++	dev_err(eth->dev, "switch initialization timed out\n");
++	ret = -ETIMEDOUT;
+ err_free:
+ 	rtl8198c_free_rings(eth);
+-	kfree(eth);
++	kvfree(eth);
++err_release:
++	atomic_set(&eth_claimed, 0);
+ 	return ret;
+ }
+ 
++/* Shutdown/removal must stop servicing DMA without resetting its rings. */
++static void eth_stop_dma(struct rtl8198c_eth *eth)
++{
++	if (!READ_ONCE(eth->dma_running))
++		return;
++
++	WRITE_ONCE(eth->dma_running, false);
++	eth_mask_switch_irq();
++	synchronize_irq(eth->irq);
++	napi_disable(&eth->napi);
++	/* Poll can still be in its epilogue after napi_complete_done(). */
++	synchronize_net();
++	cpu_w32(CPUIIMR, 0);
++	cpu_w32(CPUICR, 0);
++	cpu_r32(CPUICR);	/* Flush the command write without proving idle. */
++}
++
++static void eth_close_all(struct rtl8198c_eth *eth)
++{
++	int i;
++
++	rtnl_lock();
++	/* Close every port while the shared NAPI and all netdevs still exist. */
++	eth->ready = false;
++	for (i = 0; i < ETH_PORTS; i++)
++		if (eth->netdev[i])
++			netif_close(eth->netdev[i]);
++	eth_stop_dma(eth);
++	rtnl_unlock();
++}
++
++static void eth_shutdown(struct platform_device *pdev)
++{
++	struct rtl8198c_eth *eth = platform_get_drvdata(pdev);
++
++	if (!eth)
++		return;
++	eth_close_all(eth);
++	/* Give a published engine time to settle. This cannot make kexec safe. */
++	if (eth->dma_published)
++		msleep(20);
++}
++
+ static void eth_remove(struct platform_device *pdev)
+ {
+ 	struct rtl8198c_eth *eth = platform_get_drvdata(pdev);
+ 	int i;
+ 
+-	if (!eth) return;
+-	rtl8198c_l3_unregister(eth);
+ 	debugfs_cleanup(eth);
++	eth_close_all(eth);
++
++	free_irq(eth->irq, eth);
++	netif_napi_del(&eth->napi);
++	rtl8198c_l3_unregister(eth);
+ 	for (i = 0; i < ETH_PORTS; i++)
+ 		if (eth->netdev[i]) {
+ 			unregister_netdev(eth->netdev[i]);
+ 			free_percpu(eth->netdev[i]->tstats);
+ 			free_netdev(eth->netdev[i]);
+ 		}
++	platform_set_drvdata(pdev, NULL);
++	/* Forced device removal still leaves DMA storage and the claim pinned. */
++	if (eth->dma_published)
++		return;
+ 	rtl8198c_free_rings(eth);
+-	kfree(eth);
++	kvfree(eth);
++	atomic_set(&eth_claimed, 0);
+ }
+ 
+ static const struct of_device_id eth_match[] = {
+@@ -601,8 +698,13 @@ static const struct of_device_id eth_match[] = {
+ MODULE_DEVICE_TABLE(of, eth_match);
+ 
+ static struct platform_driver eth_driver = {
+-	.probe = eth_probe, .remove = eth_remove,
+-	.driver = { .name = "rtl8198c-eth", .of_match_table = eth_match },
++	.probe = eth_probe, .remove = eth_remove, .shutdown = eth_shutdown,
++	.driver = {
++		.name = "rtl8198c-eth",
++		.of_match_table = eth_match,
++		/* A live instance cannot hand its DMA state to a new binding. */
++		.suppress_bind_attrs = true,
++	},
+ };
+ 
+ static int __init eth_init(void)
+@@ -624,12 +726,15 @@ static int __init eth_init(void)
+ 	}
+ 	return ret;
+ }
++/* Module builds map late_initcall to module_init in linux/module.h. */
+ late_initcall(eth_init);
+ static void __exit eth_exit(void)
+ {
+ 	platform_driver_unregister(&eth_driver);
+ 	unregister_switchdev_blocking_notifier(&rtl8198c_switchdev_nb);
+ 	unregister_netdevice_notifier(&rtl8198c_eth_netdev_nb);
++	/* The root survives probe/remove, but must not survive module exit. */
++	debugfs_remove_recursive(debugfs_root);
+ }
+ module_exit(eth_exit);
+ MODULE_LICENSE("GPL");
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c
+index 1b3a129a16..e6f712182f 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c
+@@ -6,6 +6,8 @@
+  * scatter-gather, the RX queue mapping and the interrupt/NAPI handlers.
+  */
+ #include "rtl8198c.h"
++#include <asm/addrspace.h>
++#include <asm/io.h>
+ 
+ /* ================================================================
+  * Legacy pkthdr/mbuf descriptor engine
+@@ -41,362 +43,290 @@ static void rx_qmap_reset(struct rtl8198c_eth *eth)
+ 	rx_qmap_program(eth);
+ }
+ 
+-/* Reserve headroom so the IP header behind the 14-byte Ethernet header is
+- * 4-byte aligned: MIPS has no efficient unaligned access and traps into the
+- * emulator, which spinlocks under load.  The RISC writes the frame at
+- * skb->data, so the buffer handed to the hardware is 2 mod 4; RX_OFFSET
+- * is 2 for exactly this reason. */
+-static void rx_align_skb(struct sk_buff *skb)
+-{
+-	int align = ((unsigned long)skb->data + 14) & 3;
++#define RX_SLOTS	(RX_RINGS * RX_RING_SIZE)
++#define TX_SLOTS	(TX_RINGS * TX_RING_SIZE)
++#define RX_RING_BYTES	(RX_SLOTS * sizeof(u32))
++#define TX_RING_BYTES	(TX_SLOTS * sizeof(u32))
++#define PKTHDR_BYTES	((RX_SLOTS + TX_SLOTS) * sizeof(struct pkthdr))
++#define MBUF_BYTES	((RX_SLOTS + TX_SLOTS) * sizeof(struct mbuf))
++#define RX_DMA_OFFSET	2	/* keep the known RX address alignment */
++#define RX_DMA_ALIGN	32	/* cache line size in both levels on this SoC */
++#define TX_TAIL_BYTES	32	/* keep payload and FCS in the final mbuf */
++
++/* A tiny coherent tail backs the FCS span without copying the whole skb. */
++struct rtl8198c_tx_chain {
++	struct mbuf mb[MAX_SKB_FRAGS + 1];
++	u8 tail[TX_TAIL_BYTES + ETH_FCS_LEN];
++};
+ 
+-	if (align)
+-		skb_reserve(skb, 4 - align);
+-}
++#define TX_CHAIN_BYTES	(TX_SLOTS * sizeof(struct rtl8198c_tx_chain))
+ 
+-static struct sk_buff *rx_alloc_skb(struct rtl8198c_eth *eth, gfp_t gfp)
++static bool dma_matches_phys(dma_addr_t dma, phys_addr_t phys, size_t size)
+ {
+-	struct sk_buff *skb;
+-
+-	skb = __netdev_alloc_skb(NULL, eth->rx_bufsz + RX_BUF_SLACK, gfp);
+-	if (skb)
+-		rx_align_skb(skb);
+-	return skb;
++	return dma == phys && dma <= DMA_BIT_MASK(29) &&
++	       size - 1 <= DMA_BIT_MASK(29) - dma;
+ }
+ 
+-/* Refill from the NAPI poll: napi_alloc_skb() takes the skb struct from the
+- * per-CPU NAPI cache instead of the generic allocator. */
+-static struct sk_buff *rx_alloc_skb_napi(struct rtl8198c_eth *eth)
++/* DMA_HSB_ADDR_MARK used segment addresses in the original driver.
++ * Preserve that encoding only for an identity-mapped uncached allocation. */
++static bool dma_addr_valid(const void *cpu, dma_addr_t dma, size_t size)
+ {
+-	struct sk_buff *skb;
++	return dma <= DMA_BIT_MASK(29) && size - 1 <= DMA_BIT_MASK(29) - dma &&
++	       (unsigned long)cpu == CKSEG1ADDR(dma);
++}
+ 
+-	skb = napi_alloc_skb(&eth->napi, eth->rx_bufsz + RX_BUF_SLACK);
+-	if (skb)
+-		rx_align_skb(skb);
+-	return skb;
++static void *alloc_coherent(struct rtl8198c_eth *eth, size_t size,
++			    dma_addr_t *dma)
++{
++	void *cpu = dma_alloc_coherent(eth->dev, size, dma, GFP_KERNEL);
++
++	if (!cpu)
++		return ERR_PTR(-ENOMEM);
++	if (!dma_addr_valid(cpu, *dma, size)) {
++		dma_free_coherent(eth->dev, size, cpu, *dma);
++		dev_err(eth->dev, "switch requires identity-mapped uncached DMA\n");
++		return ERR_PTR(-EADDRNOTAVAIL);
++	}
++	return cpu;
+ }
+ 
+-/* RX mbuf ring index for an mbuf pointer (0..RX_RINGS*RX_RING_SIZE-1).
+- * The pool is shared with TX, whose mbufs come first. */
+ static int rx_mbuf_idx(struct rtl8198c_eth *eth, struct mbuf *mb)
+ {
+-	return ((u8 *)mb - (u8 *)kseg1(eth->mbuf_pool)) /
+-		sizeof(struct mbuf) - TX_RINGS * RING_SIZE;
++	unsigned long off = (unsigned long)mb -
++			    (unsigned long)(eth->mbuf_pool + TX_SLOTS);
++
++	/* A corrupted ph_mbuf must not select memory outside the RX pool. */
++	if (off >= RX_SLOTS * sizeof(*mb) || off % sizeof(*mb))
++		return -1;
++	return off / sizeof(*mb);
+ }
+ 
+-/* Point the CPU interface at the rings and start it.
+- *
+- * CPUTPDCR0/1 read back as the hardware's current descriptor pointer, not
+- * the base written here (a ring with 13 entries queued reads as
+- * base + 13 * 4), so a ring base can never be verified by reading it back.
+- */
+-void rtl8198c_eth_rings_program(struct rtl8198c_eth *eth)
++static void ring_bases_write(struct rtl8198c_eth *eth)
+ {
++	u32 rx = CKSEG1ADDR(eth->rx_ring_dma);
++	u32 tx = CKSEG1ADDR(eth->tx_ring_dma);
+ 	int i;
+ 
+ 	for (i = 0; i < RX_RINGS; i++)
+-		cpu_w32(CPURPDCR0 + i * 4, (u32)eth->rx_ring +
+-			i * RX_RING_SIZE * sizeof(u32));
+-	cpu_w32(CPUTPDCR0, (u32)eth->tx_ring);
+-	cpu_w32(CPUTPDCR1, (u32)eth->tx_ring + TX_RING_SIZE * sizeof(u32));
+-	cpu_w32(CPURMDCR0, (u32)eth->mbuf_ring);
++		cpu_w32(CPURPDCR0 + i * 4, rx + i * RX_RING_SIZE * sizeof(u32));
++	cpu_w32(CPUTPDCR0, tx);
++	cpu_w32(CPUTPDCR1, tx + TX_RING_SIZE * sizeof(u32));
++	cpu_w32(CPURMDCR0, CKSEG1ADDR(eth->mbuf_ring_dma));
++}
++
++/* Ring base reads can report cursors. Program the validated DMA address
++ * and order the descriptor writes before publishing any base. */
++void rtl8198c_eth_rings_program(struct rtl8198c_eth *eth)
++{
++	wmb();
++	ring_bases_write(eth);
+ 	rx_qmap_program(eth);
+ 	cpu_w32(CPUIISR, cpu_r32(CPUIISR));
+-	cpu_w32(CPUICR, BIT(31) | BIT(30) | BIT(3) | MBUF_2048);
+ 	cpu_w32(DMA_CR1, (RING_SIZE - 1) * sizeof(u32));
+ 	cpu_w32(DMA_CR4, cpu_r32(DMA_CR4) |
+ 			TX_RING0_TAIL_AWARE | TX_RING1_TAIL_AWARE);
+ 	cpu_w32(TXRINGCR, TX_RING0_EN | TX_RING1_EN);
++	cpu_w32(DMA_CR0, cpu_r32(DMA_CR0) | DMA_HSB_ADDR_MARK);
++	/* Again with the address mark and the ring setup in place. Draft 27
++	 * wrote the bases before the mark in probe and once more at open; only
++	 * that sequence is known to work. */
++	ring_bases_write(eth);
++	/* Set descriptor format: TX_PKTHDR_8198C_DEF (bits[9:8]=0) + gather mode.
++	 * CF_TX_GATHER lets the RISC gather a descriptor chain into one packet,
++	 * which is what the TX scatter-gather path relies on.
++	 * The engine must know the format before it is switched on. */
++	cpu_w32(CPUICR1, cpu_r32(CPUICR1) & ~CF_PKT_HDR_TYPE_MASK);
++	cpu_w32(CPUICR1, cpu_r32(CPUICR1) | BIT(6));
++	wmb();
++	cpu_w32(CPUICR, TXCMD | RXCMD | BIT(3) | MBUF_2048);
+ }
+ 
+ int rtl8198c_alloc_rings(struct rtl8198c_eth *eth)
+ {
+-	int i, r;
+-	struct pkthdr *pkt;
+-	struct mbuf *mb;
+-	int total_pkthdr, total_mbuf;
+-	u32 pkthdr_pool_sz, mbuf_pool_sz, sg_pool_sz;
+-
+-	/* Ring arrays: u32 pointer arrays for rx, tx, mbuf.  The caller
+-	 * (eth_probe) frees whatever was allocated if this fails. */
+-	eth->rx_ring = rtl8198c_uncached_alloc(RX_RINGS * RX_RING_SIZE * sizeof(u32), NULL,
+-				      &eth->rx_ring_k0);
+-	if (!eth->rx_ring) return -ENOMEM;
+-	eth->tx_ring = rtl8198c_uncached_alloc(TX_RINGS * RING_SIZE * sizeof(u32), NULL,
+-				      &eth->tx_ring_k0);
+-	if (!eth->tx_ring) return -ENOMEM;
+-	eth->mbuf_ring = rtl8198c_uncached_alloc(RX_RINGS * RX_RING_SIZE * sizeof(u32), NULL,
+-					&eth->mbuf_ring_k0);
+-	if (!eth->mbuf_ring) return -ENOMEM;
+-
+-	/* Pools: one pkthdr/mbuf per RX and TX descriptor. */
+-	total_pkthdr = RING_SIZE * (RX_RINGS + TX_RINGS);
+-	total_mbuf   = RING_SIZE * (RX_RINGS + TX_RINGS);
+-	pkthdr_pool_sz  = total_pkthdr * sizeof(struct pkthdr);
+-	mbuf_pool_sz    = total_mbuf * sizeof(struct mbuf);
+-
+-	eth->pktHdr_pool = kmalloc(pkthdr_pool_sz, GFP_KERNEL);
+-	if (!eth->pktHdr_pool) return -ENOMEM;
+-	memset(eth->pktHdr_pool, 0, pkthdr_pool_sz);
+-	cache_wb_inv(eth->pktHdr_pool, pkthdr_pool_sz);
+-
+-	eth->mbuf_pool = kmalloc(mbuf_pool_sz, GFP_KERNEL);
+-	if (!eth->mbuf_pool) return -ENOMEM;
+-	memset(eth->mbuf_pool, 0, mbuf_pool_sz);
+-	cache_wb_inv(eth->mbuf_pool, mbuf_pool_sz);
+-
+-	sg_pool_sz = TX_RINGS * TX_RING_SIZE * TX_SG_MBUF *
+-		     sizeof(struct mbuf);
+-	eth->sg_mbuf_k0 = kmalloc(sg_pool_sz, GFP_KERNEL);
+-	if (!eth->sg_mbuf_k0) return -ENOMEM;
+-	memset(eth->sg_mbuf_k0, 0, sg_pool_sz);
+-	cache_wb_inv(eth->sg_mbuf_k0, sg_pool_sz);
+-	eth->sg_mbuf_pool = (struct mbuf *)kseg1(eth->sg_mbuf_k0);
+-
+-	/* Init TX pkthdr entries — all pointers converted to KSEG1 (uncached)
+-	 * so the RISC can read/write them coherently. */
+-	pkt = (struct pkthdr *)kseg1(eth->pktHdr_pool);
+-	mb  = (struct mbuf *)kseg1(eth->mbuf_pool);
+-	for (i = 0; i < TX_RINGS * RING_SIZE; i++) {
+-		memset(pkt, 0, sizeof(*pkt));
+-		memset(mb, 0, sizeof(*mb));
+-		pkt->ph_mbuf = mb;
+-		pkt->ph_len = 0;
+-		pkt->ph_flags = PKTHDR_USED | PKT_OUTGOING;
+-		pkt->ph_type = 0;
+-		pkt->ph_portlist = 0;
+-		mb->m_next = NULL;
+-		mb->m_pkthdr = pkt;
+-		mb->m_flags = MBUF_USED | MBUF_EXT | MBUF_PKTHDR | MBUF_EOR;
+-		mb->m_data = NULL;
+-		mb->m_extbuf = NULL;
+-		mb->m_extsize = 0;
+-		eth->tx_ring[i] = (u32)pkt | DESC_RISC_OWNED;
+-		pkt++;
+-		mb++;
+-	}
+-	/* Each TX ring is a ring of its own, so each gets its own wrap bit. */
++	u32 ph_base, mb_base;
++	void *cpu;
++	int i;
++
++	/* Allocate all descriptors through the DMA API so the cached alias
++	 * is cleaned once and is never part of the ownership protocol. */
++	cpu = alloc_coherent(eth, RX_RING_BYTES, &eth->rx_ring_dma);
++	if (IS_ERR(cpu))
++		return PTR_ERR(cpu);
++	eth->rx_ring = cpu;
++	cpu = alloc_coherent(eth, TX_RING_BYTES, &eth->tx_ring_dma);
++	if (IS_ERR(cpu))
++		return PTR_ERR(cpu);
++	eth->tx_ring = cpu;
++	cpu = alloc_coherent(eth, RX_RING_BYTES, &eth->mbuf_ring_dma);
++	if (IS_ERR(cpu))
++		return PTR_ERR(cpu);
++	eth->mbuf_ring = cpu;
++	cpu = alloc_coherent(eth, PKTHDR_BYTES, &eth->pkthdr_dma);
++	if (IS_ERR(cpu))
++		return PTR_ERR(cpu);
++	eth->pktHdr_pool = cpu;
++	cpu = alloc_coherent(eth, MBUF_BYTES, &eth->mbuf_dma);
++	if (IS_ERR(cpu))
++		return PTR_ERR(cpu);
++	eth->mbuf_pool = cpu;
++	cpu = alloc_coherent(eth, TX_CHAIN_BYTES, &eth->tx_chain_dma);
++	if (IS_ERR(cpu))
++		return PTR_ERR(cpu);
++	eth->tx_chain = cpu;
++	/* Mapping records need no physically contiguous memory. */
++	eth->tx_buf = kvcalloc(TX_SLOTS, sizeof(*eth->tx_buf), GFP_KERNEL);
++	if (!eth->tx_buf)
++		return -ENOMEM;
++	ph_base = CKSEG1ADDR(eth->pkthdr_dma);
++	mb_base = CKSEG1ADDR(eth->mbuf_dma);
++
++	/* Ring entries hold bus encodings. Only setup writes these addresses. */
++	for (i = 0; i < TX_SLOTS; i++)
++		eth->tx_ring[i] = ph_base + i * sizeof(struct pkthdr);
+ 	for (i = 0; i < TX_RINGS; i++)
+ 		eth->tx_ring[(i + 1) * TX_RING_SIZE - 1] |= DESC_WRAP;
+ 
+-	/* Init RX pkthdr + mbuf entries.  The shared mbuf ring is laid out
+-	 * ring by ring, so MBUF index = ring * RX_RING_SIZE + slot.  Buffers
+-	 * are attached by rtl8198c_refill_rx() at open, when the budget size is known
+-	 * and the CPU engine is still stopped. */
+-	eth->rx_bufsz = RX_BUF_MIN;
+-	for (r = 0; r < RX_RINGS; r++) {
+-		for (i = 0; i < RX_RING_SIZE; i++) {
+-			int idx = r * RX_RING_SIZE + i;
+-
+-			memset(pkt, 0, sizeof(*pkt));
+-			memset(mb, 0, sizeof(*mb));
+-			pkt->ph_mbuf = mb;
+-			pkt->ph_len = 0;
+-			pkt->ph_flags = PKTHDR_USED | PKT_INCOMING;
+-			pkt->ph_type = 0;
+-			pkt->ph_portlist = 0;
+-			mb->m_next = NULL;
+-			mb->m_pkthdr = pkt;
+-			mb->m_len = 0;
+-			mb->m_flags = MBUF_USED | MBUF_EXT | MBUF_PKTHDR | MBUF_EOR;
+-			mb->m_extsize = eth->rx_bufsz;
+-			/* Bound by rtl8198c_refill_rx(): rx_align_skb() reserves 0..2
+-			 * bytes so the IP header lands on a 4-byte boundary,
+-			 * and the RISC writes at skb->data. */
+-			mb->m_data = mb->m_extbuf = NULL;
+-			eth->rx_ring[idx] = (u32)pkt | DESC_SWCORE_OWNED;
+-			eth->mbuf_ring[idx] = (u32)mb | DESC_SWCORE_OWNED;
+-			pkt++;
+-			mb++;
+-		}
+-	}
+-	for (r = 0; r < RX_RINGS; r++)
+-		eth->rx_ring[(r + 1) * RX_RING_SIZE - 1] |= DESC_WRAP;
+-	eth->mbuf_ring[RX_RINGS * RX_RING_SIZE - 1] |= DESC_WRAP;
+-
+-	/* TX completion tracking; the RX slots are filled by rtl8198c_refill_rx(). */
+-	for (i = 0; i < RX_RINGS * RX_RING_SIZE; i++)
+-		eth->rx_skb[i] = NULL;
+-	for (r = 0; r < TX_RINGS; r++)
+-		for (i = 0; i < TX_RING_SIZE; i++)
+-			eth->tx_skb[r][i] = NULL;
+-
+-	/* Program ring base registers at system (KSEG1) addresses.  The
+-	 * queue->ring map must be in place before RX is enabled. */
+-	for (r = 0; r < RX_RINGS; r++)
+-		cpu_w32(CPURPDCR0 + r * 4, (u32)eth->rx_ring +
+-			r * RX_RING_SIZE * sizeof(u32));
+-	cpu_w32(CPUTPDCR0, (u32)eth->tx_ring);
+-	cpu_w32(CPUTPDCR1, (u32)eth->tx_ring + TX_RING_SIZE * sizeof(u32));
+-	cpu_w32(CPURMDCR0, (u32)eth->mbuf_ring);
+-	rx_qmap_reset(eth);
+-	/* Ring addresses are programmed here but the CPU interface stays
+-	 * disabled until the first eth_open().  Enabling it now would let the
+-	 * RISC fill descriptors before the driver starts polling, and the
+-	 * ring pointers can only be reset while the engine is stopped. */
+-	cpu_w32(DMA_CR1, (RING_SIZE - 1) * sizeof(u32));
+-	cpu_w32(DMA_CR4, cpu_r32(DMA_CR4) |
+-			TX_RING0_TAIL_AWARE | TX_RING1_TAIL_AWARE);
+-	cpu_w32(TXRINGCR, TX_RING0_EN | TX_RING1_EN);
+-	cpu_w32(DMA_CR0, cpu_r32(DMA_CR0) | DMA_HSB_ADDR_MARK);
++	for (i = 0; i < RX_SLOTS; i++) {
++		int slot = TX_SLOTS + i;
+ 
+-	for (r = 0; r < RX_RINGS; r++) {
+-		eth->rx_head[r] = 0;
+-		eth->rx_ring_packets[r] = 0;
++		eth->rx_ring[i] = ph_base + slot * sizeof(struct pkthdr);
++		eth->mbuf_ring[i] = mb_base + slot * sizeof(struct mbuf);
+ 	}
+-	for (r = 0; r < TX_RINGS; r++)
+-		eth->tx_head[r] = eth->tx_tail[r] = 0;
+-
++	for (i = 0; i < RX_RINGS; i++)
++		eth->rx_ring[(i + 1) * RX_RING_SIZE - 1] |= DESC_WRAP;
++	eth->mbuf_ring[RX_SLOTS - 1] |= DESC_WRAP;
++	for (i = 0; i < ARRAY_SIZE(eth->rx_qmap); i++)
++		eth->rx_qmap[i] = min(i, RX_RINGS - 1);
+ 	return 0;
+ }
+ 
+-void rtl8198c_free_rx_skbs(struct rtl8198c_eth *eth)
++static unsigned int rx_map_len(const struct rtl8198c_eth *eth)
+ {
+-	int i;
+-
+-	for (i = 0; i < RX_RINGS * RX_RING_SIZE; i++) {
+-		if (!eth->rx_skb[i])
+-			continue;
+-		dev_kfree_skb_any(eth->rx_skb[i]);
+-		eth->rx_skb[i] = NULL;
+-	}
++	return ALIGN(eth->rx_bufsz + RX_DMA_OFFSET, RX_DMA_ALIGN);
+ }
+ 
+-void rtl8198c_free_rings(struct rtl8198c_eth *eth)
++static int rx_map_skb(struct rtl8198c_eth *eth, struct rtl8198c_rx_buf *buf,
++		      bool napi)
+ {
+-	rtl8198c_free_rx_skbs(eth);
+-	kfree(eth->rx_ring_k0);
+-	kfree(eth->tx_ring_k0);
+-	kfree(eth->mbuf_ring_k0);
+-	kfree(eth->pktHdr_pool);
+-	kfree(eth->mbuf_pool);
+-	kfree(eth->sg_mbuf_k0);
++	unsigned int len = rx_map_len(eth);
++	unsigned int headroom = NET_SKB_PAD + (napi ? NET_IP_ALIGN : 0);
++	gfp_t gfp = napi ? GFP_ATOMIC | __GFP_NOWARN : GFP_KERNEL;
++	struct sk_buff *skb;
++	u8 *start;
++	dma_addr_t dma;
++	int ret = -ENOMEM;
++
++	/* Use a kmalloc-backed head for dma_map_single(), avoiding page fragments. */
++	skb = alloc_skb(headroom + len + RX_DMA_ALIGN - 1, gfp);
++	if (!skb)
++		return ret;
++	skb_reserve(skb, headroom);
++
++	/* Neither headroom nor skb_shared_info can share a mapped cache line. */
++	start = PTR_ALIGN(skb->data, RX_DMA_ALIGN);
++	if (WARN_ON_ONCE(start + len > skb_end_pointer(skb)))
++		goto err_skb;
++	skb_reserve(skb, start - skb->data + RX_DMA_OFFSET);
++
++	dma = dma_map_single(eth->dev, start, len, DMA_FROM_DEVICE);
++	if (dma_mapping_error(eth->dev, dma))
++		goto err_skb;
++	if (!dma_matches_phys(dma, virt_to_phys(start), len)) {
++		dma_unmap_single(eth->dev, dma, len, DMA_FROM_DEVICE);
++		ret = -EADDRNOTAVAIL;
++		goto err_skb;
++	}
++	buf->skb = skb;
++	buf->dma = dma;
++	return 0;
++
++err_skb:
++	dev_kfree_skb_any(skb);
++	return ret;
+ }
+ 
+-/* Buffer size for the largest MTU any port is configured with.  The RX
+- * ring is shared by all ports, so it has to cover the biggest frame the
+- * switch may hand to the CPU. */
+-static u16 rx_buf_wanted(struct rtl8198c_eth *eth)
++static void free_rx_payloads(struct rtl8198c_eth *eth)
+ {
+-	u16 mtu = 0;
+ 	int i;
+ 
+-	for (i = 0; i < ETH_PORTS; i++)
+-		if (eth->port_mtu[i] > mtu)
+-			mtu = eth->port_mtu[i];
+-	return mtu + RX_BUF_SLACK > RX_BUF_MIN ? MBUF_BUF_SIZE : RX_BUF_MIN;
++	/* Only an unpublished allocation prefix may be unwound here. */
++	for (i = 0; i < RX_SLOTS && eth->rx_buf[i].skb; i++) {
++		dma_unmap_single(eth->dev, eth->rx_buf[i].dma, rx_map_len(eth),
++				 DMA_FROM_DEVICE);
++		dev_kfree_skb_any(eth->rx_buf[i].skb);
++		eth->rx_buf[i].skb = NULL;
++	}
+ }
+ 
+-/* Resize the RX buffers.  The caller must have the CPU engine stopped and
+- * refill afterwards; freeing before allocating keeps the peak at one set. */
+-void rtl8198c_eth_rx_bufs_sync(struct rtl8198c_eth *eth)
++void rtl8198c_free_rings(struct rtl8198c_eth *eth)
+ {
+-	u16 want = rx_buf_wanted(eth);
+-
+-	if (want == eth->rx_bufsz)
++	/* CPUICR has no proved drain acknowledgement. Keep every DMA target. */
++	if (eth->dma_published)
+ 		return;
+-	rtl8198c_free_rx_skbs(eth);
+-	eth->rx_bufsz = want;
++
++	free_rx_payloads(eth);
++	kvfree(eth->tx_buf);
++	if (eth->tx_chain)
++		dma_free_coherent(eth->dev, TX_CHAIN_BYTES, eth->tx_chain,
++				  eth->tx_chain_dma);
++	if (eth->rx_ring)
++		dma_free_coherent(eth->dev, RX_RING_BYTES, eth->rx_ring,
++				  eth->rx_ring_dma);
++	if (eth->tx_ring)
++		dma_free_coherent(eth->dev, TX_RING_BYTES, eth->tx_ring,
++				  eth->tx_ring_dma);
++	if (eth->mbuf_ring)
++		dma_free_coherent(eth->dev, RX_RING_BYTES, eth->mbuf_ring,
++				  eth->mbuf_ring_dma);
++	if (eth->pktHdr_pool)
++		dma_free_coherent(eth->dev, PKTHDR_BYTES, eth->pktHdr_pool,
++				  eth->pkthdr_dma);
++	if (eth->mbuf_pool)
++		dma_free_coherent(eth->dev, MBUF_BYTES, eth->mbuf_pool,
++				  eth->mbuf_dma);
+ }
+ 
+-/* Point the RX side at its rings and enable it.  TX is deliberately left
+- * alone: its ring pointers, head/tail and in-flight descriptors must keep
+- * running across an RX buffer resize. */
+-static void eth_rx_rings_program(struct rtl8198c_eth *eth)
++static void rx_set_payload(struct rtl8198c_eth *eth, struct mbuf *mb, int idx)
+ {
+-	int i;
+-
+-	for (i = 0; i < RX_RINGS; i++)
+-		cpu_w32(CPURPDCR0 + i * 4, (u32)eth->rx_ring +
+-			i * RX_RING_SIZE * sizeof(u32));
+-	cpu_w32(CPURMDCR0, (u32)eth->mbuf_ring);
+-	rx_qmap_program(eth);
+-	/* Status is write-1-to-clear: drop stale bits before the enable so a
+-	 * frame completing immediately still leaves an interrupt pending. */
+-	cpu_w32(CPUIISR, cpu_r32(CPUIISR));
+-	cpu_w32(CPUICR, cpu_r32(CPUICR) | RXCMD);
++	/* Restore the known device address even when the ASIC updated m_data. */
++	mb->m_data = mb->m_extbuf = (void *)
++		CKSEG0ADDR(eth->rx_buf[idx].dma + RX_DMA_OFFSET);
++	mb->m_extsize = eth->rx_bufsz;
++	mb->m_len = 0;
+ }
+ 
+-/* Rebuild the RX ring after an MTU change.  The engine is pointed at
+- * skb->data values that are about to be freed, and its ring pointers only
+- * reset while RX is stopped. */
+-void rtl8198c_eth_rx_restart(struct rtl8198c_eth *eth)
++int rtl8198c_alloc_payloads(struct rtl8198c_eth *eth)
+ {
+-	u16 old = eth->rx_bufsz;
+-	int i;
+-
+-	napi_disable(&eth->napi);
+-	cpu_w32(CPUIIMR, 0);
+-	cpu_w32(CPUICR, cpu_r32(CPUICR) & ~RXCMD);
++	int mtu = 0, ret, i;
+ 
+-	/* Reprogramming CPURPDCR puts the RISC back at slot 0, so the
+-	 * driver's consumer index has to go back with it. */
+-	for (i = 0; i < RX_RINGS; i++)
+-		eth->rx_head[i] = 0;
+-
+-	rtl8198c_free_rx_skbs(eth);
+-	rtl8198c_eth_rx_bufs_sync(eth);
+-	if (rtl8198c_refill_rx(eth)) {
+-		/* Out of memory at the new size: go back to the old one rather
+-		 * than leave the interface deaf. */
+-		eth->rx_bufsz = old;
+-		if (rtl8198c_refill_rx(eth)) {
+-			/* No buffers at all: leave RX disabled rather than let
+-			 * the RISC write through the stale m_data pointers.
+-			 * TX and NAPI stay alive; the next open retries. */
+-			rtl8198c_switch_start();
+-			napi_enable(&eth->napi);
+-			napi_schedule(&eth->napi);
+-			return;
++	/* Fix the RX capacity before the first publication. */
++	for (i = 0; i < ETH_PORTS; i++)
++		mtu = max(mtu, (int)eth->port_mtu[i]);
++	eth->rx_bufsz = mtu + RX_BUF_SLACK > RX_BUF_MIN ?
++			MBUF_BUF_SIZE : RX_BUF_MIN;
++
++	for (i = 0; i < RX_SLOTS; i++) {
++		ret = rx_map_skb(eth, &eth->rx_buf[i], false);
++		if (ret) {
++			free_rx_payloads(eth);
++			return ret;
+ 		}
+ 	}
+-	eth_rx_rings_program(eth);
+-	/* Re-arms RX_DONE (and the GIMR gate) after the stop above. */
+-	rtl8198c_switch_start();
+-	napi_enable(&eth->napi);
+-	napi_schedule(&eth->napi);
+-}
+ 
+-/* Give every RX descriptor a buffer and hand the ring back to the RISC.
+- * The buffers exist from rtl8198c_alloc_rings() on a first open; a stop frees them
+- * and this reallocates them.  A stop can leave descriptors filled but
+- * unread, so clear those too: the restart reprograms the RISC ring
+- * pointers, and a stale ph_len read against a rebound buffer would deliver
+- * the wrong bytes. */
+-int rtl8198c_refill_rx(struct rtl8198c_eth *eth)
+-{
+-	int r, i;
++	for (i = 0; i < RX_SLOTS; i++) {
++		int slot = TX_SLOTS + i;
++		struct pkthdr *ph = &eth->pktHdr_pool[slot];
++		struct mbuf *mb = &eth->mbuf_pool[slot];
+ 
+-	for (r = 0; r < RX_RINGS; r++) {
+-		for (i = 0; i < RX_RING_SIZE; i++) {
+-			int idx = r * RX_RING_SIZE + i;
+-			struct pkthdr *ph = (struct pkthdr *)
+-				(eth->rx_ring[idx] &
+-				 ~(DESC_OWNED_BIT | DESC_WRAP));
+-			struct sk_buff *skb = eth->rx_skb[idx];
+-
+-			if (!skb) {
+-				skb = rx_alloc_skb(eth, GFP_KERNEL);
+-				if (!skb) {
+-					rtl8198c_free_rx_skbs(eth);
+-					return -ENOMEM;
+-				}
+-				eth->rx_skb[idx] = skb;
+-			}
+-			/* The RISC rewrites ph_mbuf to the mbuf it took from
+-			 * the linear mbuf ring; put the descriptor's own mbuf
+-			 * back so a restart begins from the init mapping. */
+-			ph->ph_mbuf = (struct mbuf *)(eth->mbuf_ring[idx] &
+-						      ~(DESC_OWNED_BIT |
+-							DESC_WRAP));
+-			ph->ph_len = 0;
+-			ph->ph_mbuf->m_len = 0;
+-			ph->ph_mbuf->m_data = ph->ph_mbuf->m_extbuf = skb->data;
+-			ph->ph_mbuf->m_extsize = eth->rx_bufsz;
+-			cache_wb_inv(skb->data, eth->rx_bufsz);
+-			eth->rx_ring[idx] |= DESC_SWCORE_OWNED;
+-			eth->mbuf_ring[idx] |= DESC_SWCORE_OWNED;
+-		}
++		ph->ph_mbuf = (void *)CKSEG1ADDR(eth->mbuf_dma +
++						slot * sizeof(*mb));
++		ph->ph_flags = PKTHDR_USED | PKT_INCOMING;
++		mb->m_pkthdr = (void *)CKSEG1ADDR(eth->pkthdr_dma +
++						  slot * sizeof(*ph));
++		mb->m_flags = MBUF_USED | MBUF_EXT | MBUF_PKTHDR | MBUF_EOR;
++		rx_set_payload(eth, mb, i);
++		eth->mbuf_ring[i] |= DESC_SWCORE_OWNED;
++		eth->rx_ring[i] |= DESC_SWCORE_OWNED;
+ 	}
+ 	return 0;
+ }
+@@ -425,186 +355,205 @@ static void ipv4_hdr_csum(struct iphdr *iph)
+  * else leaves the fields cleared and returns false, and the caller
+  * finishes the checksum in software.
+  */
+-static bool tx_csum_describe(struct sk_buff *skb, struct pkthdr *ph)
++static bool tx_csum_describe(const struct iphdr *iph, struct pkthdr *ph)
+ {
+-	u8 proto;
+-
+-	ph->ph_type = 0;
+-	ph->ph_vlanTagged = 0;
+-	ph->ph_LLCTagged = 0;
+-	ph->ph_pppeTagged = 0;
+-	ph->ph_ipIpv4 = 0;
+-	ph->ph_ipIpv4_1st = 0;
+-	ph->ph_ipIpv6 = 0;
+-	ph->ph_ipIpv6HdrLen = 0;
+-
+-	if (skb->protocol != htons(ETH_P_IP))
+-		return false;
+-
+-	/* CHECKSUM_PARTIAL means the L4 header is present and the packet is
+-	 * not fragmented yet (fragmentation happens after the transport
+-	 * checksum is set up). */
+-	proto = ip_hdr(skb)->protocol;
+-	ph->ph_ipIpv4 = 1;
+-	ph->ph_ipIpv4_1st = 1;
+-
+-	if (proto == IPPROTO_TCP)
++	if (iph->protocol == IPPROTO_TCP)
+ 		ph->ph_type = PKTHDR_TCP;
+-	else if (proto == IPPROTO_UDP)
++	else if (iph->protocol == IPPROTO_UDP)
+ 		ph->ph_type = PKTHDR_UDP;
+ 	else
+ 		return false;
+ 
++	ph->ph_ipIpv4 = 1;
++	ph->ph_ipIpv4_1st = 1;
+ 	return true;
+ }
+ 
+-/* TX using legacy pkthdr/mbuf format */
++static void tx_unmap(struct rtl8198c_eth *eth, struct rtl8198c_tx_buf *buf)
++{
++	/* On allocation failure only the mapped prefix was constructed. */
++	while (buf->mapped > 1) {
++		unsigned int i = --buf->mapped;
++
++		dma_unmap_page(eth->dev, buf->dma[i], buf->len[i], DMA_TO_DEVICE);
++	}
++	if (buf->mapped) {
++		dma_unmap_single(eth->dev, buf->dma[0], buf->len[0], DMA_TO_DEVICE);
++		buf->mapped = 0;
++	}
++}
++
++static void tx_mbuf_set(struct mbuf *mb, u32 ph, u32 next, u32 addr,
++			unsigned int len, u8 flags)
++{
++	mb->m_pkthdr = (void *)ph;
++	mb->m_next = (void *)next;
++	mb->m_data = mb->m_extbuf = (void *)addr;
++	mb->m_len = mb->m_extsize = len;
++	mb->m_flags = MBUF_USED | MBUF_EXT | flags;
++}
++
++static int tx_map(struct rtl8198c_eth *eth, struct sk_buff *skb, int slot)
++{
++	struct rtl8198c_tx_buf *buf = &eth->tx_buf[slot];
++	struct rtl8198c_tx_chain *chain = &eth->tx_chain[slot];
++	dma_addr_t chain_dma = eth->tx_chain_dma + slot * sizeof(*chain);
++	struct mbuf *head = &eth->mbuf_pool[slot];
++	u32 ph = CKSEG1ADDR(eth->pkthdr_dma + slot * sizeof(struct pkthdr));
++	unsigned int nfrags = skb_shinfo(skb)->nr_frags;
++	unsigned int len = skb_headlen(skb), tail_len = 0;
++	struct mbuf *mb = chain->mb;
++	dma_addr_t dma;
++	int i;
++
++	if (!nfrags)
++		len += ETH_FCS_LEN;	/* the linear skb has backed FCS space */
++	dma = dma_map_single(eth->dev, skb->data, len, DMA_TO_DEVICE);
++	if (dma_mapping_error(eth->dev, dma))
++		return -ENOMEM;
++	buf->dma[0] = dma;
++	buf->len[0] = len;
++	buf->mapped = 1;
++	if (!dma_matches_phys(dma, virt_to_phys(skb->data), len))
++		goto err;
++	tx_mbuf_set(head, ph, nfrags ? CKSEG1ADDR(chain_dma) : 0,
++		    CKSEG1ADDR(dma), len, MBUF_PKTHDR | (nfrags ? 0 : MBUF_EOR));
++	if (!nfrags)
++		return 0;
++
++	/* Keep some real payload in the final mbuf, followed by zeroed FCS
++	 * backing. Streaming maps cover the preceding bytes only. */
++	tail_len = min_t(unsigned int, TX_TAIL_BYTES,
++			 skb_frag_size(&skb_shinfo(skb)->frags[nfrags - 1]));
++	if (skb_copy_bits(skb, skb->len - tail_len, chain->tail, tail_len))
++		goto err;
++	memset(chain->tail + tail_len, 0, ETH_FCS_LEN);
++
++	for (i = 0; i < nfrags; i++) {
++		skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
++		unsigned int map_idx = buf->mapped;
++		phys_addr_t phys;
++
++		len = skb_frag_size(frag) - (i == nfrags - 1 ? tail_len : 0);
++		if (!len)
++			continue;
++		phys = page_to_phys(skb_frag_page(frag)) + skb_frag_off(frag);
++		dma = skb_frag_dma_map(eth->dev, frag, 0, len, DMA_TO_DEVICE);
++		if (dma_mapping_error(eth->dev, dma))
++			goto err;
++		buf->dma[map_idx] = dma;
++		buf->len[map_idx] = len;
++		buf->mapped++;
++		if (!dma_matches_phys(dma, phys, len))
++			goto err;
++		tx_mbuf_set(mb, ph, CKSEG1ADDR(chain_dma + map_idx * sizeof(*mb)),
++			    CKSEG0ADDR(dma), len, 0);
++		mb++;
++	}
++	tx_mbuf_set(mb, ph, 0, CKSEG1ADDR(chain_dma +
++					offsetof(struct rtl8198c_tx_chain, tail)),
++		    tail_len + ETH_FCS_LEN, MBUF_EOR);
++	return 0;
++
++err:
++	tx_unmap(eth, buf);
++	return -EIO;
++}
++
+ netdev_tx_t rtl8198c_eth_start_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	struct rtl8198c_port *p = netdev_priv(dev);
+ 	struct rtl8198c_eth *eth = p->sw;
+-	struct pkthdr *ph;
+-	void *data_k1;
++	int ring = skb->priority >= 4 ? 1 : 0;
++	unsigned int orig_len = skb->len, nfrags, pad;
+ 	unsigned long flags;
+-	u32 len = skb->len;
+-	int idx, next, i, ring, nfrags;
+-
+-	/* 802.1p priorities 4-7 take the second ring. */
+-	ring = skb->priority >= 4 ? 1 : 0;
++	struct pkthdr *ph;
++	struct iphdr iph;
++	bool offload = false;
++	int idx, next, slot, i;
++	u32 desc;
+ 
+ 	spin_lock_irqsave(&eth->tx_lock, flags);
+-
+ 	idx = eth->tx_head[ring];
+ 	next = (idx + 1) & (TX_RING_SIZE - 1);
+-	/* Check ring full: next entry must not be the done index (tx_tail) */
+ 	if (next == eth->tx_tail[ring])
+ 		goto ring_full;
+ 
+-	if (len < ETH_ZLEN) len = ETH_ZLEN;
+-
+-	ph = (struct pkthdr *)(*(volatile u32 *)
+-				&eth->tx_ring[ring * TX_RING_SIZE + idx] &
+-				~(DESC_OWNED_BIT | DESC_WRAP));
+-	if (!ph->ph_mbuf)
++	slot = ring * TX_RING_SIZE + idx;
++	desc = READ_ONCE(eth->tx_ring[slot]);
++	if (unlikely(desc & DESC_OWNED_BIT))
+ 		goto ring_full;
++	if (unlikely(skb->len < ETH_HLEN || skb->len > JUMBO_MTU + RX_BUF_SLACK))
++		goto drop;
+ 
+-	/* The RISC walks mbuf chains but knows nothing about frag_list, so
+-	 * anything it cannot express is linearised first.  frag_list appears
+-	 * on forwarded GRO-merged frames; more frags than a chain holds
+-	 * should not happen with MAX_SKB_FRAGS spare mbufs but is handled. */
+-	if (skb_is_nonlinear(skb) &&
+-	    (skb_shinfo(skb)->frag_list ||
+-	     skb_shinfo(skb)->nr_frags > TX_SG_MBUF)) {
+-		if (skb_linearize(skb)) {
+-			dev->stats.tx_dropped++;
+-			dev_kfree_skb_any(skb);
+-			spin_unlock_irqrestore(&eth->tx_lock, flags);
+-			return NETDEV_TX_OK;
+-		}
+-		len = skb->len;
+-		if (len < ETH_ZLEN)
+-			len = ETH_ZLEN;
+-		eth->tx_lin_packets++;
++	/* Keep hardware-supported fragment arrays; pad only linear skbs. */
++	nfrags = skb_shinfo(skb)->nr_frags;
++	if (skb_has_frag_list(skb) || skb->len < ETH_ZLEN || !skb_headlen(skb) ||
++	    (nfrags && !skb_frag_size(&skb_shinfo(skb)->frags[nfrags - 1]))) {
++		if (skb_linearize(skb))
++			goto drop;
++		eth->tx_lin_packets += !!nfrags;
+ 	}
++
++	ph = &eth->pktHdr_pool[slot];
++	memset(ph, 0, sizeof(*ph));
+ 	ph->ph_flags = PKTHDR_USED | PKT_OUTGOING;
++	/* Copy the small IPv4 header to avoid unaligned accesses and modify
++	 * the skb only after obtaining a writable head. */
++	if (skb->protocol == htons(ETH_P_IP) &&
++	    skb_network_offset(skb) == ETH_HLEN &&
++	    !skb_copy_bits(skb, ETH_HLEN, &iph, sizeof(iph)) &&
++	    iph.version == 4 && iph.ihl == 5)
++		offload = tx_csum_describe(&iph, ph);
+ 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+-		if (tx_csum_describe(skb, ph)) {
+-			if (skb->protocol == htons(ETH_P_IP))
+-				ipv4_hdr_csum(ip_hdr(skb));
++		if (offload) {
++			if (skb_ensure_writable(skb, ETH_HLEN + sizeof(iph)))
++				goto drop;
++			ipv4_hdr_csum(&iph);
++			memcpy(skb->data + ETH_HLEN, &iph, sizeof(iph));
+ 			ph->ph_flags |= CSUM_TCPUDP;
+ 		} else if (skb_checksum_help(skb)) {
+-			dev->stats.tx_dropped++;
+-			dev_kfree_skb_any(skb);
+-			spin_unlock_irqrestore(&eth->tx_lock, flags);
+-			return NETDEV_TX_OK;
++			goto drop;
+ 		}
+-	} else {
+-		tx_csum_describe(skb, ph);	/* clears the fields */
+ 	}
+ 
+-	/* The buffer is taken after any software checksum fixup, which can
+-	 * change skb->data (and linearise).  With fragments, the pkthdr's
+-	 * own mbuf carries
+-	 * the linear part and m_next chains one spare mbuf per fragment,
+-	 * the last marked MBUF_EOR and given four extra bytes for the CRC
+-	 * (the switch appends it after the final buffer). */
+-	nfrags = skb_shinfo(skb)->nr_frags;
+-	ph->ph_len = len + 4;
+-	eth->tx_sg_packets += !!nfrags;
+-	if (nfrags) {
+-		struct mbuf *mb = eth->sg_mbuf_pool +
+-			(ring * TX_RING_SIZE + idx) * TX_SG_MBUF;
+-		u32 headlen = skb_headlen(skb);
+-
+-		ph->ph_mbuf->m_extbuf = kseg1(skb->data);
+-		ph->ph_mbuf->m_data = ph->ph_mbuf->m_extbuf;
+-		ph->ph_mbuf->m_len = headlen;
+-		ph->ph_mbuf->m_extsize = headlen;
+-		ph->ph_mbuf->m_flags = MBUF_USED | MBUF_EXT | MBUF_PKTHDR;
+-		ph->ph_mbuf->m_next = mb;
+-		cache_wb(skb->data, headlen);
+-
+-		for (i = 0; i < nfrags; i++) {
+-			skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
+-			void *addr = page_address(skb_frag_page(frag)) +
+-				     skb_frag_off(frag);
+-			u32 fsz = skb_frag_size(frag);
+-			bool last = (i == nfrags - 1);
+-
+-			mb->m_next = last ? NULL : mb + 1;
+-			mb->m_pkthdr = ph;
+-			mb->m_data = mb->m_extbuf = addr;
+-			mb->m_len = fsz + (last ? 4 : 0);
+-			mb->m_extsize = mb->m_len;
+-			mb->m_flags = MBUF_USED | MBUF_EXT |
+-				      (last ? MBUF_EOR : 0);
+-			cache_wb(addr, fsz);
+-			mb++;
+-		}
+-	} else {
+-		data_k1 = kseg1(skb->data);
+-		ph->ph_mbuf->m_extbuf = data_k1;
+-		ph->ph_mbuf->m_data   = data_k1;
+-		ph->ph_mbuf->m_len = ph->ph_len;
+-		ph->ph_mbuf->m_extsize = ph->ph_len;
+-		ph->ph_mbuf->m_flags = MBUF_USED | MBUF_EXT | MBUF_PKTHDR |
+-				       MBUF_EOR;
+-		ph->ph_mbuf->m_next = NULL;
+-		cache_wb(skb->data, len);  /* RISC reads through its own bus */
++	if (!skb_is_nonlinear(skb)) {
++		pad = max_t(unsigned int, skb->len, ETH_ZLEN) - skb->len;
++		if (__skb_pad(skb, pad + ETH_FCS_LEN, false))
++			goto drop;
++		skb_put(skb, pad);
+ 	}
+-	/* Egress only this netdev's port.  ph_portlist is a mask here (the RX
+-	 * direction uses the same field as a port number), and the switch
+-	 * trusts it: for CPU-injected frames the RISC does not look the
+-	 * destination up again, so a frame bridged or routed out of the wrong
+-	 * netdev leaves through the wrong jack.  It also does not learn from
+-	 * these frames, so a software bridge cannot poison the FDB with a
+-	 * source it invented. */
++	if (tx_map(eth, skb, slot))
++		goto drop;
++
++	ph->ph_mbuf = (void *)CKSEG1ADDR(eth->mbuf_dma + slot * sizeof(struct mbuf));
++	ph->ph_len = skb->len + ETH_FCS_LEN;
++	/* Preserve port injection and the two priority classes. */
+ 	ph->ph_portlist = BIT(p->port);
+-	/* The priority class also selects the egress queue, so the switch
+-	 * scheduler can prefer it over bulk traffic.  QNUMCR gives every
+-	 * port two queues, one per TX ring; ph_txPriority feeds UPTCMCR1,
+-	 * which maps 0-3 to queue 0 and 4-7 to queue 1. */
+ 	ph->ph_queueId = ring;
+ 	ph->ph_txPriority = ring ? 5 : 0;
+-
+-	eth->tx_skb[ring][idx] = skb;
++	eth->tx_buf[slot].skb = skb;
+ 	eth->tx_head[ring] = next;
+ 	eth->tx_ring_packets[ring]++;
++	eth->tx_sg_packets += skb_is_nonlinear(skb);
++	dev_sw_netstats_tx_add(dev, 1, orig_len);
+ 
+-	dev_sw_netstats_tx_add(dev, 1, skb->len);
+-
+-	/* Give the descriptor to RISC (set OWN=1) and kick TXFD.  The
+-	 * doorbell is required even though DMA_CR4 has TAIL_AWARE set:
+-	 * measured, removing it queues packets (tx_head advances) but the
+-	 * RISC never dequeues them and tx_tail stays at 0. */
+-	*(volatile u32 *)&eth->tx_ring[ring * TX_RING_SIZE + idx] |=
+-		DESC_SWCORE_OWNED;
++	/* Publish the payload mappings and mbufs before OWN, then kick TX. */
++	dma_wmb();
++	WRITE_ONCE(eth->tx_ring[slot], desc | DESC_SWCORE_OWNED);
++	wmb();
+ 	cpu_w32(CPUICR, cpu_r32(CPUICR) | TXFD);
+ 	spin_unlock_irqrestore(&eth->tx_lock, flags);
+ 	return NETDEV_TX_OK;
+ 
++drop:
++	dev->stats.tx_dropped++;
++	spin_unlock_irqrestore(&eth->tx_lock, flags);
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++
+ ring_full:
+-	/* One ring serves every port, so stop all queues, not just this one. */
++	/* One ring serves every port, so stop all queues. */
+ 	for (i = 0; i < ETH_PORTS; i++)
+ 		if (eth->netdev[i])
+ 			netif_stop_queue(eth->netdev[i]);
+@@ -612,7 +561,7 @@ ring_full:
+ 	return NETDEV_TX_BUSY;
+ }
+ 
+-void rtl8198c_tx_clean(struct rtl8198c_eth *eth)
++static void rtl8198c_tx_clean(struct rtl8198c_eth *eth)
+ {
+ 	unsigned long flags;
+ 	bool freed = false;
+@@ -622,22 +571,24 @@ void rtl8198c_tx_clean(struct rtl8198c_eth *eth)
+ 	for (r = 0; r < TX_RINGS; r++) {
+ 		while (eth->tx_tail[r] != eth->tx_head[r]) {
+ 			int idx = eth->tx_tail[r];
+-			u32 v = *(volatile u32 *)
+-				&eth->tx_ring[r * TX_RING_SIZE + idx];
+-
+-			if (v & DESC_OWNED_BIT)
+-				break;	/* CPU owns = still pending */
+-			if (eth->tx_skb[r][idx]) {
+-				dev_kfree_skb_any(eth->tx_skb[r][idx]);
+-				eth->tx_skb[r][idx] = NULL;
+-			}
++			int slot = r * TX_RING_SIZE + idx;
++			struct rtl8198c_tx_buf *buf = &eth->tx_buf[slot];
++			u32 desc = READ_ONCE(eth->tx_ring[slot]);
++
++			if (desc & DESC_OWNED_BIT)
++				break;
++			/* A returned descriptor releases its exact streaming maps. */
++			dma_rmb();
++			tx_unmap(eth, buf);
++			dev_consume_skb_any(buf->skb);
++			buf->skb = NULL;
+ 			eth->tx_tail[r] = (idx + 1) & (TX_RING_SIZE - 1);
+ 			freed = true;
+ 		}
+ 	}
+ 	if (freed)
+ 		for (i = 0; i < ETH_PORTS; i++)
+-			if (eth->netdev[i])
++			if (eth->netdev[i] && netif_running(eth->netdev[i]))
+ 				netif_wake_queue(eth->netdev[i]);
+ 	spin_unlock_irqrestore(&eth->tx_lock, flags);
+ }
+@@ -703,21 +654,50 @@ static int rx_poll_ring(struct rtl8198c_eth *eth, int ring, int budget)
+ 	int base = ring * RX_RING_SIZE;
+ 	int done = 0;
+ 
++	if (eth->rx_bad_ring & BIT(ring))
++		return 0;
++
+ 	while (done < budget) {
+-		struct pkthdr *ph;
+-		struct mbuf *mb;
+ 		int idx = eth->rx_head[ring];
+-		int midx = -1;
+-		u32 v, src_port;
++		int slot = base + idx;
++		struct pkthdr *ph = &eth->pktHdr_pool[TX_SLOTS + slot];
++		struct mbuf *mb;
++		u32 v, mb_desc, src_port;
++		int midx, wire_len;
+ 
+-		/* Read descriptor via KSEG1 (uncached) — ring entries are KSEG1 pointers */
+-		v = *(volatile u32 *)&eth->rx_ring[base + idx];
+-		if (v & DESC_OWNED_BIT) break; /* CPU owns = empty */
++		v = READ_ONCE(eth->rx_ring[slot]);
++		if (v & DESC_OWNED_BIT)
++			break;
+ 
+-		ph = (struct pkthdr *)(v & ~(DESC_OWNED_BIT | DESC_WRAP));
+-		if (!ph->ph_len) break;
+-		mb = ph->ph_mbuf;
+-		if (!mb) break;
++		dma_rmb();
++		if (unlikely((v & ~(DESC_OWNED_BIT | DESC_WRAP)) != (u32)ph))
++			goto bad_slot;
++		/* Draft 27 left a zero-length slot untouched for the next poll. */
++		wire_len = READ_ONCE(ph->ph_len);
++		if (unlikely(!wire_len))
++			break;
++		dma_rmb();
++		midx = rx_mbuf_idx(eth, READ_ONCE(ph->ph_mbuf));
++		if (unlikely(midx < 0))
++			goto bad_slot;
++		mb = &eth->mbuf_pool[TX_SLOTS + midx];
++		mb_desc = READ_ONCE(eth->mbuf_ring[midx]);
++		if (unlikely((mb_desc & ~(DESC_OWNED_BIT | DESC_WRAP)) != (u32)mb))
++			goto bad_slot;
++		/* Follow draft 27's packet completion rule. Record mbuf OWN
++		 * timing without rejecting a correctly addressed mbuf. */
++		if (mb_desc & DESC_OWNED_BIT)
++			eth->rx_mbuf_own_set[ring]++;
++		/* A chain cannot be recycled by the single-mbuf RX path. */
++		if (unlikely(READ_ONCE(mb->m_next)))
++			goto bad_slot;
++
++		/* Keep servicing the rings with every port down. A dropped
++		 * packet needs neither a CPU cache sync nor a replacement. */
++		if (!READ_ONCE(eth->open_count)) {
++			eth->napi_dev->stats.rx_dropped++;
++			goto next;
++		}
+ 
+ 		/* RX ph_portlist holds the source port number on 8198C, not a
+ 		 * mask (ph_portlist & 0x7). */
+@@ -736,45 +716,36 @@ static int rx_poll_ring(struct rtl8198c_eth *eth, int ring, int budget)
+ 
+ 		{
+ 			struct net_device *rdev;
+-			struct sk_buff *skb, *new_skb;
++			struct rtl8198c_rx_buf replacement;
++			struct rtl8198c_rx_buf *buf = &eth->rx_buf[midx];
++			struct sk_buff *skb;
+ 			bool flooded;
+-			int len = ph->ph_len - 4; /* ph_len includes CRC */
+-
+-			midx = rx_mbuf_idx(eth, mb);
+-
+-			/* The frame is in the buffer of the mbuf the RISC used,
+-			 * not the descriptor's own mbuf: the RISC takes its
+-			 * buffer from the shared *linear* mbuf ring (one entry
+-			 * per frame, whatever the RX ring) and rewrites ph_mbuf
+-			 * to the entry it took.  So the skb is keyed by mbuf
+-			 * index, and the fresh buffer goes back on that same
+-			 * mbuf, which the RISC reuses a full lap later. */
+-			if (unlikely(midx < 0 ||
+-				     midx >= RX_RINGS * RX_RING_SIZE)) {
+-				rdev = eth->napi_dev;
+-				rdev->stats.rx_dropped++;
+-				goto next;
+-			}
+-			skb = eth->rx_skb[midx];
+-			if (unlikely(!skb)) {
++			int len = wire_len - ETH_FCS_LEN;
++
++			/* A stripped VLAN tag can leave fewer than 60 bytes.
++			 * Drop runts and failed refills without touching the map. */
++			if (len < ETH_HLEN || wire_len > eth->rx_bufsz ||
++			    rx_map_skb(eth, &replacement, true)) {
+ 				eth->napi_dev->stats.rx_dropped++;
+ 				goto next;
+ 			}
++
++			skb = buf->skb;
++			/* Sync only the full lines touched by this frame. No
++			 * bounce mapping is accepted, and the tail is unused. */
++			dma_sync_single_range_for_cpu(eth->dev, buf->dma, 0,
++					ALIGN(RX_DMA_OFFSET + wire_len, RX_DMA_ALIGN),
++					DMA_FROM_DEVICE);
++			dma_unmap_single_attrs(eth->dev, buf->dma, rx_map_len(eth),
++					       DMA_FROM_DEVICE, DMA_ATTR_SKIP_CPU_SYNC);
++			*buf = replacement;
++			skb_put(skb, len);
+ 			rdev = eth_rx_netdev(eth, skb->data, src_port);
+-			new_skb = (len > 0 && len <= eth->rx_bufsz) ?
+-				rx_alloc_skb_napi(eth) : NULL;
+-			if (!new_skb) {
+-				/* Drop the frame; the old buffer stays bound. */
++			if (unlikely(!netif_running(rdev))) {
+ 				rdev->stats.rx_dropped++;
++				dev_kfree_skb_any(skb);
+ 				goto next;
+ 			}
+-
+-			mb->m_data = mb->m_extbuf = new_skb->data;
+-			mb->m_extsize = eth->rx_bufsz;
+-			eth->rx_skb[midx] = new_skb;
+-			mb->m_len = 0;
+-
+-			skb_put(skb, len);
+ 			/* Read the destination before eth_type_trans() pulls
+ 			 * the MAC header. */
+ 			flooded = eth_rx_flooded(eth, skb->data);
+@@ -815,18 +786,15 @@ static int rx_poll_ring(struct rtl8198c_eth *eth, int ring, int budget)
+ 		}
+ 
+ next:
+-		/* Return both halves to the RISC.  The mbuf is re-armed at
+-		 * the index the RISC took from its linear mbuf ring, which
+-		 * is not the descriptor slot once the ring has wrapped. */
+-		if (midx >= 0 && midx < RX_RINGS * RX_RING_SIZE) {
+-			/* New buffer, or the old one after a dropped frame,
+-			 * whose header the CPU has read. */
+-			if (eth->rx_skb[midx])
+-				cache_wb_inv(eth->rx_skb[midx]->data,
+-					     eth->rx_bufsz);
+-			eth->mbuf_ring[midx] |= DESC_SWCORE_OWNED;
+-		}
+-		eth->rx_ring[base + idx] |= DESC_SWCORE_OWNED;
++		/* Return the actual shared mbuf before releasing this packet slot. */
++		ph->ph_len = 0;
++		rx_set_payload(eth, mb, midx);
++		dma_wmb();
++		WRITE_ONCE(eth->mbuf_ring[midx],
++			   mb_desc | DESC_SWCORE_OWNED);
++		dma_wmb();
++		WRITE_ONCE(eth->rx_ring[slot], v | DESC_SWCORE_OWNED);
++		wmb();	/* Publish both OWN bits before acknowledging runout. */
+ 
+ 		/* Acknowledge any runout the drain just made stale.  The
+ 		 * status bits are write-1-to-clear, so write them blindly
+@@ -839,6 +807,16 @@ next:
+ 
+ 		eth->rx_head[ring] = (idx + 1) & (RX_RING_SIZE - 1);
+ 		done++;
++		continue;
++
++bad_slot:
++		/* Preserve an unverified slot. The shared mbuf cursor may also
++		 * be affected, so do not invent a replacement association. */
++		eth->rx_bad_ring |= BIT(ring);
++		eth->napi_dev->stats.rx_errors++;
++		dev_warn(eth->dev, "RX ring %d slot %d has invalid DMA metadata\n",
++			 ring, idx);
++		break;
+ 	}
+ 
+ 	return done;
+@@ -884,8 +862,15 @@ int rtl8198c_eth_poll(struct napi_struct *napi, int budget)
+ 		 * re-arm all of them.  The TX bits matter as much as the RX
+ 		 * ones: without them tx_clean() only runs when RX traffic
+ 		 * happens to poll the queue, so a quiet RX path stalls TX. */
+-		cpu_w32(CPUIIMR, cpu_r32(CPUIIMR) | RX_DONE_IE_ALL |
+-				TX_DONE_IP0 | TX_ALL_DONE_IP1 | LINK_CHANGE_IE);
++		/* Last close has already gated the IRQ before joining this poll. */
++		if (READ_ONCE(eth->dma_running)) {
++			u32 bad_irq = (eth->rx_bad_ring << 3) & RX_DONE_IE_ALL;
++			u32 mask = cpu_r32(CPUIIMR) | RX_DONE_IE_ALL |
++				   TX_DONE_IP0 | TX_ALL_DONE_IP1 | LINK_CHANGE_IE;
++
++			/* Keep a faulted RX queue from retriggering the poll. */
++			cpu_w32(CPUIIMR, mask & ~bad_irq);
++		}
+ 	}
+ 	return rx_done;
+ }
+@@ -897,8 +882,12 @@ int rtl8198c_eth_poll(struct napi_struct *napi, int budget)
+ irqreturn_t rtl8198c_eth_irq(int irq, void *dev_id)
+ {
+ 	struct rtl8198c_eth *eth = dev_id;
+-	u32 status = cpu_r32(CPUIISR);
++	u32 status;
+ 
++	/* The IRQ can be installed before the software ring is running. */
++	if (!READ_ONCE(eth->dma_running))
++		return IRQ_NONE;
++	status = cpu_r32(CPUIISR);
+ 	if (!status)
+ 		return IRQ_NONE;
+ 	cpu_w32(CPUIISR, status);
+@@ -937,10 +926,21 @@ static int rxstate_show(struct seq_file *s, void *unused)
+ 		u32 base = (u32)eth->rx_ring + r * RX_RING_SIZE * sizeof(u32);
+ 		u32 cur = cpu_r32(CPURPDCR0 + r * 4);
+ 
+-		seq_printf(s, "ring%d head=%d hw=%u packets=%llu\n", r,
++		seq_printf(s, "ring%d head=%d hw=%u packets=%llu mbuf_own_set=%llu\n", r,
+ 			   eth->rx_head[r], (cur - base) / sizeof(u32),
+-			   eth->rx_ring_packets[r]);
++			   eth->rx_ring_packets[r], eth->rx_mbuf_own_set[r]);
+ 	}
++	/* Show cursor offsets for restart checks without dumping addresses. */
++	for (r = 0; r < TX_RINGS; r++) {
++		u32 base = (u32)(eth->tx_ring + r * TX_RING_SIZE);
++		u32 offset = cpu_r32(CPUTPDCR0 + r * 4) - base;
++
++		seq_printf(s, "tx%d head=%d tail=%d hw=%u\n", r,
++			   eth->tx_head[r], eth->tx_tail[r],
++			   (unsigned int)(offset / sizeof(u32)));
++	}
++	seq_printf(s, "mbuf hw=%u\n", (unsigned int)
++		   ((cpu_r32(CPURMDCR0) - (u32)eth->mbuf_ring) / sizeof(u32)));
+ 	seq_printf(s, "vlan: tagged=%llu untagged=%llu last=%#x (vid %u %s)\n",
+ 		   eth->rx_vlan_tagged, eth->rx_vlan_untagged, eth->rx_vlan_last,
+ 		   eth->rx_vlan_last >> 1,
+@@ -949,15 +949,11 @@ static int rxstate_show(struct seq_file *s, void *unused)
+ 	 * mbuf index the RISC is about to use, not just the slot. */
+ 	for (i = 0; i < 4; i++) {
+ 		int idx = (eth->rx_head[0] + i) & (RX_RING_SIZE - 1);
+-		u32 v = *(volatile u32 *)&eth->rx_ring[idx];
+-		struct pkthdr *ph = (struct pkthdr *)(v & ~3u);
+-		struct mbuf *mb = ph->ph_mbuf;
+-		int mbi = mb ? rx_mbuf_idx(eth, mb) : -1;
+-
+-		seq_printf(s, " [%3d] v=%08x len=%u mb=%d skb=%px\n", idx, v,
+-			   ph->ph_len, mbi,
+-			   (mbi >= 0 && mbi < RX_RINGS * RX_RING_SIZE) ?
+-			   eth->rx_skb[mbi] : NULL);
++		u32 v = READ_ONCE(eth->rx_ring[idx]);
++
++		/* Debug output must not dereference a hardware-written pointer. */
++		seq_printf(s, " [%3d] owned=%u\n", idx,
++			   (unsigned int)!!(v & DESC_OWNED_BIT));
+ 	}
+ 	return 0;
+ }
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l2.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l2.c
+index feab27d91a..142acce04b 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l2.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l2.c
+@@ -6,6 +6,7 @@
+  * netif table, aging, and the FDB/VLAN netdev operations.
+  */
+ #include "rtl8198c.h"
++#include <linux/iopoll.h>
+ 
+ /* ===== L2 switching — FDB, VLAN, STP, QoS, netif table ===== */
+ 
+@@ -15,12 +16,20 @@
+  * VLAN and static FDB entries, so callers must re-create them (see the
+  * ordering note above taci_lock).  The MIB counters clear, but their register
+  * block is not decoded on this SoC, so switch-level drops stay invisible. */
+-static void l2_table_clear(void)
++static int l2_table_clear(void)
+ {
++	u32 status, done = BIT(10) | BIT(13);
++	int ret;
++
+ 	sys_w32(MEMCR, 0);
+ 	sys_w32(MEMCR, 0x7F);	/* MEMCR = 0x7F */
+-	while ((sys_r32(MEMCR) & ((1 << 10) | (1 << 13))) != ((1 << 10) | (1 << 13)));
++	/* A failed table clear is a probe failure, not a busy loop. */
++	ret = read_poll_timeout(sys_r32, status, (status & done) == done,
++				100, 20000, false, MEMCR);
++	if (ret)
++		return ret;
+ 	sys_w32(MIB_CONTROL, 0x0007FFFF);
++	return 0;
+ }
+ 
+ /* Every switch table goes through this one engine: stop the table lookup
+@@ -34,39 +43,83 @@ static void l2_table_clear(void)
+  * entries afterwards, or the board silently loses connectivity.
+  */
+ static DEFINE_MUTEX(taci_lock);
++static bool taci_initializing;
++static bool taci_init_fault;
++
++void rtl8198c_taci_init_begin(void)
++{
++	taci_init_fault = false;
++	taci_initializing = true;
++}
++
++bool rtl8198c_taci_init_end(void)
++{
++	taci_initializing = false;
++	return taci_init_fault;
++}
++
++static bool taci_wait(u32 reg, u32 mask, u32 expected)
++{
++	u32 status;
++
++	if (!read_poll_timeout_atomic(sys_r32, status,
++				      (status & mask) == expected,
++				      1, 1000, false, reg))
++		return true;
++
++	/* Abort a partial probe script. Runtime callers may try a new
++	 * transaction once the pre-command busy check passes. */
++	if (taci_initializing)
++		taci_init_fault = true;
++	pr_err_ratelimited("rtl8198c-eth: switch table engine timed out\n");
++	return false;
++}
+ 
+ /* TACI table write helper — TLU stop, fill TCRs, set TAA, issue CMD, TLU start.
+  * CMD_BITS: 0x9 = CMD_FORCE, 0x3 = CMD_ADD, 0x1 = CMD_START (read). */
+-void rtl8198c_taci_write_entry(u32 taa, const u32 e[8], u32 cmd_bits)
++int rtl8198c_taci_write_entry(u32 taa, const u32 e[8], u32 cmd_bits)
+ {
+ 	u32 sw;
+-	int i;
++	int i, ret = -ETIMEDOUT;
+ 
+ 	mutex_lock(&taci_lock);
++	if ((taci_initializing && taci_init_fault) ||
++	    !taci_wait(SWTACR, TACI_ACTION, 0))
++		goto unlock;
+ 	sw = sys_r32(SWTCR0);
+ 	sys_w32(SWTCR0, sw | BIT(18));
+-	while (!(sys_r32(SWTCR0) & BIT(19)));
+-	while (sys_r32(SWTACR) & TACI_ACTION);
++	if (!taci_wait(SWTCR0, BIT(19), BIT(19)) ||
++	    !taci_wait(SWTACR, TACI_ACTION, 0))
++		goto resume;
+ 	for (i = 0; i < 8; i++)
+ 		sys_w32(TCR0 + i * 4, e[i]);
+ 	sys_w32(SWTAA, taa);
+ 	sys_w32(SWTACR, cmd_bits);
+-	while (sys_r32(SWTACR) & TACI_ACTION);
++	if (taci_wait(SWTACR, TACI_ACTION, 0))
++		ret = 0;
++resume:
++	/* Release the lookup stop request even if this command failed. */
+ 	sys_w32(SWTCR0, sw & ~BIT(18));
++unlock:
+ 	mutex_unlock(&taci_lock);
++	return ret;
+ }
+ 
+ /* Read one table entry.  The switch learns and ages entries asynchronously,
+  * so a single read can catch the hardware in the middle of an update: read
+  * the entry twice and retry until both copies agree. */
+-void rtl8198c_taci_read_entry(u32 taa, u32 e[8])
++int rtl8198c_taci_read_entry(u32 taa, u32 e[8])
+ {
+ 	u32 again[8];
+ 	int i, tries;
+ 
+ 	mutex_lock(&taci_lock);
+-	while (sys_r32(SWTACR) & TACI_ACTION)
+-		;
++	if ((taci_initializing && taci_init_fault) ||
++	    !taci_wait(SWTACR, TACI_ACTION, 0)) {
++		/* A failed lookup cannot be treated as an empty entry. */
++		mutex_unlock(&taci_lock);
++		return -ETIMEDOUT;
++	}
+ 	for (tries = 0; tries < 4; tries++) {
+ 		for (i = 0; i < 8; i++)
+ 			e[i] = sys_r32(taa + i * 4);
+@@ -76,6 +129,7 @@ void rtl8198c_taci_read_entry(u32 taa, u32 e[8])
+ 			break;
+ 	}
+ 	mutex_unlock(&taci_lock);
++	return 0;
+ }
+ 
+ /* ===== L2 FDB entry encoding =====
+@@ -177,7 +231,8 @@ static int l2_fdb_find(const u8 *mac, u32 fid, struct l2_fdb_entry *f)
+ 	u8 col;
+ 
+ 	for (col = 0; col < L2_COLS; col++) {
+-		rtl8198c_taci_read_entry(l2_entry_taa(row, col), e);
++		if (rtl8198c_taci_read_entry(l2_entry_taa(row, col), e))
++			return -ETIMEDOUT;
+ 		if (!l2_entry_valid(e))
+ 			continue;
+ 		l2_entry_parse(e, row, col, f);
+@@ -199,7 +254,10 @@ int rtl8198c_l2_fdb_lookup(const u8 *mac, u32 fid, u16 *l2)
+ 
+ 	mutex_lock(&l2_fdb_lock);
+ 	for (col = 0; col < L2_COLS; col++) {
+-		rtl8198c_taci_read_entry(l2_entry_taa(row, col), e);
++		if (rtl8198c_taci_read_entry(l2_entry_taa(row, col), e)) {
++			mutex_unlock(&l2_fdb_lock);
++			return -ETIMEDOUT;
++		}
+ 		if (!l2_entry_valid(e))
+ 			continue;
+ 		l2_entry_parse(e, row, col, &f);
+@@ -226,16 +284,18 @@ int rtl8198c_l2_fdb_pin(const u8 *mac, u32 fid)
+ 
+ 	mutex_lock(&l2_fdb_lock);
+ 	for (col = 0; col < L2_COLS; col++) {
+-		rtl8198c_taci_read_entry(l2_entry_taa(row, col), e);
++		if (rtl8198c_taci_read_entry(l2_entry_taa(row, col), e)) {
++			err = -ETIMEDOUT;
++			break;
++		}
+ 		if (!l2_entry_valid(e))
+ 			continue;
+ 		l2_entry_parse(e, row, col, &f);
+ 		if (f.fid != fid || !ether_addr_equal(f.mac, mac))
+ 			continue;
+ 		l2_entry_build(e, mac, f.member, f.ext, f.to_cpu, true, fid);
+-		rtl8198c_taci_write_entry(l2_entry_taa(row, col), e,
+-					  TACI_CMD_FORCE);
+-		err = 0;
++		err = rtl8198c_taci_write_entry(l2_entry_taa(row, col), e,
++						TACI_CMD_FORCE);
+ 		break;
+ 	}
+ 	mutex_unlock(&l2_fdb_lock);
+@@ -254,7 +314,9 @@ int rtl8198c_l2_fdb_add(const u8 *mac, u8 member, u8 ext, bool to_cpu, u32 fid)
+ 
+ 	mutex_lock(&l2_fdb_lock);
+ 	for (col = 0; col < L2_COLS; col++) {
+-		rtl8198c_taci_read_entry(l2_entry_taa(row, col), e);
++		err = rtl8198c_taci_read_entry(l2_entry_taa(row, col), e);
++		if (err)
++			goto out;
+ 		if (!l2_entry_valid(e)) {
+ 			if (free_col == L2_COLS)
+ 				free_col = col;
+@@ -263,7 +325,7 @@ int rtl8198c_l2_fdb_add(const u8 *mac, u8 member, u8 ext, bool to_cpu, u32 fid)
+ 		l2_entry_parse(e, row, col, &f);
+ 		if (f.fid == fid && ether_addr_equal(f.mac, mac)) {
+ 			l2_entry_build(e, mac, member, ext, to_cpu, true, fid);
+-			rtl8198c_taci_write_entry(l2_entry_taa(row, col), e,
++			err = rtl8198c_taci_write_entry(l2_entry_taa(row, col), e,
+ 					 BIT(0) | BIT(3));	/* FORCE */
+ 			goto out;
+ 		}
+@@ -273,7 +335,8 @@ int rtl8198c_l2_fdb_add(const u8 *mac, u8 member, u8 ext, bool to_cpu, u32 fid)
+ 		goto out;
+ 	}
+ 	l2_entry_build(e, mac, member, ext, to_cpu, true, fid);
+-	rtl8198c_taci_write_entry(l2_entry_taa(row, free_col), e, BIT(0) | BIT(3));
++	err = rtl8198c_taci_write_entry(l2_entry_taa(row, free_col), e,
++					BIT(0) | BIT(3));
+ out:
+ 	mutex_unlock(&l2_fdb_lock);
+ 	return err;
+@@ -289,7 +352,7 @@ int rtl8198c_l2_fdb_del(const u8 *mac, u32 fid)
+ 	err = l2_fdb_find(mac, fid, &f);
+ 	/* Forcing an all-zero entry deletes it. */
+ 	if (!err)
+-		rtl8198c_taci_write_entry(l2_entry_taa(f.row, f.col), zero,
++		err = rtl8198c_taci_write_entry(l2_entry_taa(f.row, f.col), zero,
+ 				 BIT(0) | BIT(3));
+ 	mutex_unlock(&l2_fdb_lock);
+ 	return err;
+@@ -309,7 +372,8 @@ static void l2_fdb_flush_dynamic(u32 fid)
+ 	mutex_lock(&l2_fdb_lock);
+ 	for (row = 0; row < L2_ROWS; row++) {
+ 		for (col = 0; col < L2_COLS; col++) {
+-			rtl8198c_taci_read_entry(l2_entry_taa(row, col), e);
++			if (rtl8198c_taci_read_entry(l2_entry_taa(row, col), e))
++				goto unlock;
+ 			if (!l2_entry_valid(e))
+ 				continue;
+ 			l2_entry_parse(e, row, col, &f);
+@@ -321,6 +385,7 @@ static void l2_fdb_flush_dynamic(u32 fid)
+ 					 BIT(0) | BIT(3));
+ 		}
+ 	}
++unlock:
+ 	mutex_unlock(&l2_fdb_lock);
+ }
+ 
+@@ -361,10 +426,10 @@ static void l2_fdb_init(const u8 macs[][ETH_ALEN], u32 n)
+ 		rtl8198c_l2_fdb_add(macs[i], 0, 1, true, i ? L2_FID_LAN : L2_FID_WAN);
+ }
+ /* ===== L2 init ===== */
+-void rtl8198c_switch_l2_init(const u8 macs[][ETH_ALEN])
++int rtl8198c_switch_l2_init(const u8 macs[][ETH_ALEN])
+ {
+ 	u32 v;
+-	int i;
++	int i, ret;
+ 
+ 	/* MSCR: disable engines, then clear STP */
+ 	v = sys_r32(MSCR);
+@@ -390,7 +455,9 @@ void rtl8198c_switch_l2_init(const u8 macs[][ETH_ALEN])
+ 	v |= BIT(10)|BIT(11)|BIT(13);
+ 	sys_w32(SWTCR1, v);
+ 
+-	l2_table_clear();
++	ret = l2_table_clear();
++	if (ret)
++		return ret;
+ 
+ 	/* FFCR: clear both TOCPU bits so unknown unicast and multicast are
+ 	 * flooded normally.  Measured: these bits do not gate CPU delivery.
+@@ -549,6 +616,8 @@ void rtl8198c_switch_l2_init(const u8 macs[][ETH_ALEN])
+ 	 * The switch hardware can parse and encapsulate/decapsulate
+ 	 * PPPoE headers.  Enable this in the ACL engine. */
+ 	sys_w32(ALECR, sys_r32(ALECR) | BIT(18)); /* EN_PPPOE */
++	/* Do not register ports after a partial switch initialization. */
++	return taci_init_fault ? -ETIMEDOUT : 0;
+ }
+ 
+ /* Netif table + VLAN creation (after the descriptor rings).
+@@ -883,7 +952,8 @@ static int fdb_show(struct seq_file *s, void *v)
+ 
+ 	for (row = 0; row < L2_ROWS; row++) {
+ 		for (col = 0; col < L2_COLS; col++) {
+-			rtl8198c_taci_read_entry(l2_entry_taa(row, col), e);
++			if (rtl8198c_taci_read_entry(l2_entry_taa(row, col), e))
++				return -ETIMEDOUT;
+ 			if (!l2_entry_valid(e))
+ 				continue;
+ 			l2_entry_parse(e, row, col, &f);
+@@ -1261,7 +1331,8 @@ int rtl8198c_eth_fdb_dump(struct sk_buff *skb, struct netlink_callback *cb,
+ 
+ 	for (row = 0; row < L2_ROWS; row++) {
+ 		for (col = 0; col < L2_COLS; col++) {
+-			rtl8198c_taci_read_entry(l2_entry_taa(row, col), e);
++			if (rtl8198c_taci_read_entry(l2_entry_taa(row, col), e))
++				return -ETIMEDOUT;
+ 			if (!l2_entry_valid(e))
+ 				continue;
+ 			l2_entry_parse(e, row, col, &f);
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l3.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l3.c
+index 7610ff8976..aef63cc8a3 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l3.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l3.c
+@@ -808,13 +808,6 @@ static int l3_fib_event(struct notifier_block *nb, unsigned long event,
+ 
+ 	if (info->family != AF_INET)
+ 		return NOTIFY_DONE;
+-	if (eth->l3.resyncing) {
+-		if (event == FIB_EVENT_ENTRY_REPLACE ||
+-		    event == FIB_EVENT_ENTRY_ADD)
+-			l3_fib_store(eth, (const struct fib_entry_notifier_info *)
+-				     info);
+-		return NOTIFY_DONE;
+-	}
+ 	if (!eth->l3.enabled)
+ 		return NOTIFY_DONE;
+ 
+@@ -1076,6 +1069,53 @@ static void l3_clear(struct rtl8198c_eth *eth)
+ 		rtl8198c_l3_table_write(TBL_NEXTHOP, i, e);
+ }
+ 
++struct l3_fib_snapshot {
++	struct notifier_block nb;
++	struct rtl8198c_eth *eth;
++};
++
++static void l3_snapshot_reset(struct notifier_block *nb)
++{
++	struct l3_fib_snapshot *snapshot =
++		container_of(nb, struct l3_fib_snapshot, nb);
++
++	/* A consistency retry starts with an empty mirror. */
++	snapshot->eth->l3.fib_count = 0;
++	snapshot->eth->l3.overflow = false;
++}
++
++static int l3_snapshot_event(struct notifier_block *nb, unsigned long event,
++			     void *ptr)
++{
++	struct l3_fib_snapshot *snapshot =
++		container_of(nb, struct l3_fib_snapshot, nb);
++	struct fib_notifier_info *info = ptr;
++
++	if (info->family == AF_INET &&
++	    (event == FIB_EVENT_ENTRY_REPLACE || event == FIB_EVENT_ENTRY_ADD))
++		l3_fib_store(snapshot->eth, (struct fib_entry_notifier_info *)ptr);
++	return NOTIFY_DONE;
++}
++
++static void l3_fib_refresh(struct rtl8198c_eth *eth)
++{
++	struct l3_fib_snapshot snapshot = {
++		.nb.notifier_call = l3_snapshot_event,
++		.eth = eth,
++	};
++
++	/* The exported registration API can dump a consistent snapshot.
++	 * Keep the permanent event notifier attached during the refresh. */
++	l3_snapshot_reset(&snapshot.nb);
++	if (register_fib_notifier(&init_net, &snapshot.nb, l3_snapshot_reset,
++				  NULL)) {
++		/* An incomplete route snapshot must fall back to the CPU. */
++		eth->l3.overflow = true;
++		return;
++	}
++	unregister_fib_notifier(&init_net, &snapshot.nb);
++}
++
+ static void l3_work_fn(struct work_struct *work)
+ {
+ 	struct rtl8198c_eth *eth = container_of(work, struct rtl8198c_eth,
+@@ -1092,11 +1132,7 @@ static void l3_work_fn(struct work_struct *work)
+ 				memcpy(eth->l3_vid[i].mac,
+ 				       eth->l3_vid[i].owner->dev_addr, ETH_ALEN);
+ 		rtl8198c_l3_netif_sync(eth);
+-		eth->l3.resyncing = true;
+-		eth->l3.fib_count = 0;
+-		eth->l3.overflow = false;
+-		fib_notify(&init_net, &eth->l3.fib_nb, NULL);
+-		eth->l3.resyncing = false;
++		l3_fib_refresh(eth);
+ 		l3_recompute(eth);
+ 	} else {
+ 		l3_clear(eth);
+@@ -1141,18 +1177,16 @@ int rtl8198c_l3_register(struct rtl8198c_eth *eth)
+ 	eth->l3.neigh_nb.notifier_call = l3_neigh_event;
+ 	eth->l3.addr_nb.notifier_call = l3_addr_event;
+ 
+-	eth->l3.resyncing = true;
++	/* This subscription schedules work; the worker owns the snapshot. */
+ 	err = register_fib_notifier(&init_net, &eth->l3.fib_nb, NULL, NULL);
+-	eth->l3.resyncing = false;
+ 	if (err)
+ 		return err;
+ 	register_netevent_notifier(&eth->l3.neigh_nb);
+ 	register_inetaddr_notifier(&eth->l3.addr_nb);
+ 	eth->l3.registered = true;
+ 
+-	/* Addresses configured before the driver probed.  The vid lookup
+-	 * filters the walk, so this stays independent of the device model. */
+-	rtnl_lock();
++	/* Probe holds RTNL through registration and this initial scan. */
++	ASSERT_RTNL();
+ 	mutex_lock(&eth->l3.lock);
+ 	for_each_netdev(&init_net, dev) {
+ 		struct in_device *in_dev = dev->ip_ptr;
+@@ -1166,7 +1200,6 @@ int rtl8198c_l3_register(struct rtl8198c_eth *eth)
+ 	}
+ 	rtl8198c_l3_netif_sync(eth);
+ 	mutex_unlock(&eth->l3.lock);
+-	rtnl_unlock();
+ 	return 0;
+ }
+ 
+@@ -1359,7 +1392,10 @@ static void l3_dump_table(struct seq_file *s, const char *title, u32 tbl,
+ 
+ 	seq_printf(s, "\n%s (%u)\n", title, count);
+ 	for (i = 0; i < count; i++) {
+-		rtl8198c_taci_read_entry(tbl + i * 32, e);
++		if (rtl8198c_taci_read_entry(tbl + i * 32, e)) {
++			seq_puts(s, "  hardware read timed out\n");
++			return;
++		}
+ 		if (!e[0] && !e[1] && !e[2] && !e[3]) {
+ 			if (show_empty) {
+ 				seq_printf(s, "  [%u] empty\n", i);
+@@ -1517,7 +1553,9 @@ static ssize_t taci_write(struct file *file, const char __user *ubuf,
+ 			return -EINVAL;
+ 		taci_last.type = type;
+ 		taci_last.index = index;
+-		rtl8198c_taci_read_entry(base + index * 32, taci_last.words);
++		taci_last.valid = false;
++		if (rtl8198c_taci_read_entry(base + index * 32, taci_last.words))
++			return -ETIMEDOUT;
+ 		taci_last.valid = true;
+ 		return len;
+ 	}
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l4.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l4.c
+index c8c10a9faa..43e78eb70b 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l4.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l4.c
+@@ -719,7 +719,10 @@ static int l4_offload_stats(struct rtl8198c_eth *eth,
+ 	}
+ 	out = rtl8198c_l4_hash(s->t.tcp, s->t.int_ip, s->t.int_port,
+ 			       s->t.rem_ip, s->t.rem_port);
+-	rtl8198c_taci_read_entry(TBL_TCP_UDP + out * 32, e);
++	if (rtl8198c_taci_read_entry(TBL_TCP_UDP + out * 32, e)) {
++		mutex_unlock(&eth->l4.lock);
++		return -ETIMEDOUT;
++	}
+ 	if (!(e[1] & BIT(0))) {
+ 		mutex_unlock(&eth->l4.lock);
+ 		return -ENOENT;
+@@ -937,7 +940,10 @@ static int l4_show(struct seq_file *s, void *unused)
+ 
+ 	seq_puts(s, "\nhardware (valid entries not in the mirror):\n");
+ 	for (i = 0; i < L4_SESSIONS; i++) {
+-		rtl8198c_taci_read_entry(TBL_TCP_UDP + i * 32, e);
++		if (rtl8198c_taci_read_entry(TBL_TCP_UDP + i * 32, e)) {
++			seq_puts(s, "  hardware read timed out\n");
++			break;
++		}
+ 		if (!(e[1] & BIT(0)))
+ 			continue;
+ 		used++;
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c
+index be64a12094..1b8b3dc76f 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c
+@@ -19,24 +19,30 @@ static int eth_open(struct net_device *dev)
+ 	struct rtl8198c_eth *eth = p->sw;
+ 	int ret;
+ 
+-	/* The CPU interface is shared: the first netdev to come up arms the
+-	 * rings and starts the engine, the last one to go down stops it. */
+-	if (!eth->open_count) {
+-		/* Buffers follow the largest port MTU; this runs before the
+-		 * engine starts, so a resize costs nothing. */
+-		rtl8198c_eth_rx_bufs_sync(eth);
+-		ret = rtl8198c_refill_rx(eth);
+-		if (ret)
++	/* Registration and last close must not race a first publication. */
++	if (!eth->ready)
++		return -ENODEV;
++	/* A published engine stays live across administrative closes. */
++	if (!eth->dma_published) {
++		/* Pin the module before allocation and retain it at publication. */
++		if (!try_module_get(THIS_MODULE))
++			return -ENODEV;
++		ret = rtl8198c_alloc_payloads(eth);
++		if (ret) {
++			module_put(THIS_MODULE);
+ 			return ret;
+-
++		}
++		get_device(eth->dev);
++		eth->dma_published = true;
++		napi_enable(&eth->napi);
++		WRITE_ONCE(eth->dma_running, true);
+ 		rtl8198c_eth_rings_program(eth);
+ 		rtl8198c_switch_start();
+-		napi_enable(&eth->napi);
+-		/* Frames can complete between the RX enable and the interrupt
+-		 * mask being armed; poll once so they are not stranded. */
+-		napi_schedule(&eth->napi);
+ 	}
+-	eth->open_count++;
++	WRITE_ONCE(eth->open_count, eth->open_count + 1);
++	/* Poll after the first open, including an administrative reopen. */
++	if (eth->open_count == 1)
++		napi_schedule(&eth->napi);
+ 	/* A cable may already be in: the interrupt only reports changes, so
+ 	 * take the port's link state now. */
+ 	rtl8198c_link_update(eth);
+@@ -48,28 +54,13 @@ static int eth_stop(struct net_device *dev)
+ {
+ 	struct rtl8198c_port *p = netdev_priv(dev);
+ 	struct rtl8198c_eth *eth = p->sw;
+-	int i;
+ 
++	/* The netdev core has stopped new submissions before ndo_stop. */
+ 	netif_stop_queue(dev);
+-	/* No link reports while the engine is down, and a closed port has no
+-	 * carrier to report. */
+ 	netif_carrier_off(dev);
+-	if (--eth->open_count)
+-		return 0;
+-
+-	/* SIRR.TRXRDY is deliberately left set: the PSCR and descriptor
+-	 * blocks expect it, and the next open does not repeat the hard
+-	 * reset.  The link-down path does the same. */
+-	napi_disable(&eth->napi);
+-	cpu_w32(CPUIIMR, 0);
+-	cpu_w32(CPUICR, 0);
+-	sys_w32(GIMR, sys_r32(GIMR) & ~BSP_SW_IE);
+-	rtl8198c_tx_clean(eth);
+-	rtl8198c_free_rx_skbs(eth);
+-	for (i = 0; i < TX_RINGS; i++)
+-		eth->tx_head[i] = eth->tx_tail[i] = 0;
+-	for (i = 0; i < RX_RINGS; i++)
+-		eth->rx_head[i] = 0;
++	/* Keep NAPI servicing the rings, even when no port accepts RX.
++	 * A restart must not depend on a DMA drain or cursor reset. */
++	WRITE_ONCE(eth->open_count, eth->open_count - 1);
+ 	return 0;
+ }
+ 
+@@ -115,14 +106,13 @@ static int eth_change_mtu(struct net_device *dev, int new_mtu)
+ 
+ 	if (new_mtu < ETH_MIN_MTU || new_mtu > JUMBO_MTU)
+ 		return -EINVAL;
++	/* Published RX capacity stays fixed even with every port down. */
++	if (eth->dma_published && new_mtu + RX_BUF_SLACK > eth->rx_bufsz)
++		return -EBUSY;
+ 	dev->mtu = new_mtu;
+ 	eth->port_mtu[p->port] = new_mtu;
+ 	/* The switch's netif entry carries the MTU it will accept. */
+ 	rtl8198c_l3_netif_sync(eth);
+-	/* The RX ring is shared, so a bigger MTU on one port may need bigger
+-	 * buffers for every frame the CPU receives. */
+-	if (eth->open_count)
+-		rtl8198c_eth_rx_restart(eth);
+ 	return 0;
+ }
+ 
+@@ -473,15 +463,16 @@ static void ethtool_get_ethtool_stats(struct net_device *dev,
+ 
+ 	for (p = 0; p < ETH_PORTS; p++) {
+ 		u32 phy = rtl8198c_port_phy_id(p);
+-		u32 bmsr = rtl8198c_mdio_read(phy, 1);
+-		bool up = !!(bmsr & BIT(2));
++		int bmsr = rtl8198c_mdio_read(phy, MII_BMSR);
++		bool up = bmsr >= 0 && (bmsr & BMSR_LSTATUS);
++		int stat1000 = up ? rtl8198c_mdio_read(phy, MII_STAT1000) : 0;
+ 
+ 		/* 1000BASE-T status bit 13 = local receiver OK, i.e. the
+ 		 * link really is at 1G; other speeds are not reported by a
+ 		 * standard register. */
+ 		data[n++] = up;
+-		data[n++] = up && (rtl8198c_mdio_read(phy, MII_STAT1000) &
+-				   STAT1000_LOCAL_RX_OK);
++		/* A timeout cannot assert either link or gigabit status. */
++		data[n++] = stat1000 >= 0 && (stat1000 & STAT1000_LOCAL_RX_OK);
+ 		data[n++] = eth->rx_port_packets[p];
+ 	}
+ 
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_phy.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_phy.c
+index f3690a2962..e1c0e57cfd 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_phy.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_phy.c
+@@ -6,26 +6,74 @@
+  * power/Green Ethernet, and the ethtool link settings.
+  */
+ #include "rtl8198c.h"
++#include <linux/iopoll.h>
+ 
+ /* ===== MDIO helpers ===== */
+-void rtl8198c_mdio_write(u32 phy, u32 reg, u32 val)
++static DEFINE_SPINLOCK(mdio_lock);
++static bool mdio_initializing;
++static bool mdio_init_fault;
++
++void rtl8198c_mdio_init_begin(void)
++{
++	mdio_init_fault = false;
++	mdio_initializing = true;
++}
++
++bool rtl8198c_mdio_init_end(void)
+ {
+-	sys_w32(MDCIOCR, MDIO_WRITE | (phy << 24) | (reg << 16) | val);
+-	while (sys_r32(MDCIOSR) & MDIO_BUSY);
++	mdio_initializing = false;
++	return mdio_init_fault;
+ }
++
++static int mdio_command(u32 command)
++{
++	unsigned long flags;
++	u32 status;
++	int ret = -ETIMEDOUT;
++
++	/* Serialize commands and wait before issuing a new one, including
++	 * after a late completion. Abort only the multi-step probe script. */
++	spin_lock_irqsave(&mdio_lock, flags);
++	if (mdio_initializing && mdio_init_fault)
++		goto unlock;
++
++	ret = read_poll_timeout_atomic(sys_r32, status, !(status & MDIO_BUSY),
++				       1, 1000, false, MDCIOSR);
++	if (!ret) {
++		sys_w32(MDCIOCR, command);
++		ret = read_poll_timeout_atomic(sys_r32, status, !(status & MDIO_BUSY),
++					       1, 1000, false, MDCIOSR);
++	}
++	if (ret) {
++		if (mdio_initializing)
++			mdio_init_fault = true;
++		pr_err_ratelimited("rtl8198c-eth: MDIO timed out\n");
++	} else {
++		ret = status & 0xffff;
++	}
++unlock:
++	spin_unlock_irqrestore(&mdio_lock, flags);
++	return ret;
++}
++
++int rtl8198c_mdio_write(u32 phy, u32 reg, u32 val)
++{
++	int ret = mdio_command(MDIO_WRITE | (phy << 24) | (reg << 16) | val);
++
++	return ret < 0 ? ret : 0;
++}
++
+ /* PHY 0 is strapped to address 8 on this board. */
+-/* MDIO address of a port's GPHY: port 0 answers at 8, ports 1-4 at their
+- * own number.  The same mapping is repeated inline in gphy_wb(),
+- * sram98c_write() and phy_refine(), which all walk the five PHYs. */
+ u32 rtl8198c_port_phy_id(u32 port) { return port ? port : 8; }
+ 
+-u32 rtl8198c_mdio_read(u32 phy, u32 reg)
++int rtl8198c_mdio_read(u32 phy, u32 reg)
+ {
+-	sys_w32(MDCIOCR, (phy << 24) | (reg << 16));
+-	while (sys_r32(MDCIOSR) & MDIO_BUSY);
+-	return sys_r32(MDCIOSR) & 0xffff;
++	return mdio_command((phy << 24) | (reg << 16));
++}
++static int gphy_page(u32 phy, u32 page)
++{
++	return rtl8198c_mdio_write(phy, 31, page);
+ }
+-static void gphy_page(u32 phy, u32 page) { rtl8198c_mdio_write(phy, 31, page); }
+ 
+ static void gphy_wb(u32 page, u32 reg, u32 mask, u32 val)
+ {
+@@ -69,16 +117,25 @@ static void gphy_clear_irq(u32 page, u32 reg)
+  * 28 the data.  The table is write-only through this indirect port and
+  * cannot be read back, which is why the green/power settings are reported
+  * as "applied" rather than read from the PHY. */
+-static void sram98c_write(u32 addr, u32 val)
++static int sram98c_write(u32 addr, u32 val)
+ {
+ 	int i;
++
+ 	for (i = 0; i < 5; i++) {
+-		u32 id = (i == 0) ? 8 : i;
+-		gphy_page(id, 0xa43);
+-		rtl8198c_mdio_write(id, 27, addr);
+-		rtl8198c_mdio_write(id, 28, val);
+-		gphy_page(id, 0);
++		u32 id = rtl8198c_port_phy_id(i);
++		int ret, restore;
++
++		/* Never send data after a failed page or address selection. */
++		ret = gphy_page(id, 0xa43);
++		if (!ret)
++			ret = rtl8198c_mdio_write(id, 27, addr);
++		if (!ret)
++			ret = rtl8198c_mdio_write(id, 28, val);
++		restore = gphy_page(id, 0);
++		if (ret || restore)
++			return ret ?: restore;
+ 	}
++	return 0;
+ }
+ 
+ /* Green Ethernet ("link-on" and cable-length power saving) is a set of
+@@ -101,13 +158,18 @@ static const struct sram98c_word green_off_sram[] = {
+ 	{ 0x8089, 0x44 }, { 0x808e, 0x23 },
+ };
+ 
+-static void green_set(bool on)
++static int green_set(bool on)
+ {
+ 	const struct sram98c_word *w = on ? green_on_sram : green_off_sram;
+ 	int i;
+ 
+-	for (i = 0; i < ARRAY_SIZE(green_on_sram); i++)
+-		sram98c_write(w[i].addr, w[i].val);
++	for (i = 0; i < ARRAY_SIZE(green_on_sram); i++) {
++		int ret = sram98c_write(w[i].addr, w[i].val);
++
++		if (ret)
++			return ret;
++	}
++	return 0;
+ }
+ 
+ static const u16 phy_98c_para[] = {
+@@ -142,7 +204,11 @@ static int phy_refine(void)
+ 		timeout = 1000;
+ 		gphy_page(pid, 0xb80);
+ 		while (timeout--) {
+-			if (rtl8198c_mdio_read(pid, 16) & BIT(6))
++			int status = rtl8198c_mdio_read(pid, 16);
++
++			if (status < 0)
++				return status;
++			if (status & BIT(6))
+ 				break;
+ 		}
+ 		gphy_page(pid, 0);
+@@ -170,7 +236,11 @@ static int phy_refine(void)
+ 		timeout = 1000;
+ 		gphy_page(pid, 0xb80);
+ 		while (timeout--) {
+-			if (!(rtl8198c_mdio_read(pid, 16) & BIT(6)))
++			int status = rtl8198c_mdio_read(pid, 16);
++
++			if (status < 0)
++				return status;
++			if (!(status & BIT(6)))
+ 				break;
+ 		}
+ 		gphy_page(pid, 0);
+@@ -196,8 +266,7 @@ static const u16 phy_98c_ado[] = {
+ static void gphy_ado_patch(u32 port)
+ {
+ 	u32 phy = port ? port : 8;
+-	u32 v;
+-	int i, timeout;
++	int i, timeout, v;
+ 
+ 	/* wait until the patch engine is idle (page 0xa46 reg 21 bits 10:8 = 3) */
+ 	timeout = 20000;
+@@ -205,6 +274,8 @@ static void gphy_ado_patch(u32 port)
+ 		gphy_page(phy, 0xa46);
+ 		v = rtl8198c_mdio_read(phy, 21);
+ 		gphy_page(phy, 0);
++		if (v < 0)
++			return;
+ 		if (((v >> 8) & 0x7) == 3)
+ 			break;
+ 	}
+@@ -216,6 +287,8 @@ static void gphy_ado_patch(u32 port)
+ 		gphy_page(phy, 0xb80);
+ 		v = rtl8198c_mdio_read(phy, 16);
+ 		gphy_page(phy, 0);
++		if (v < 0)
++			return;
+ 		if (v & BIT(6))
+ 			break;
+ 	}
+@@ -249,8 +322,9 @@ static void gphy_efuse_calibrate(void)
+ 		sys_w32(EFUSE_CONFIG, sys_r32(EFUSE_CONFIG) | EFUSE_CFG_INT_STS);
+ 		sys_w32(EFUSE_CMD, i);
+ 		timeout = 20000;
+-		while (!(sys_r32(EFUSE_CONFIG) & EFUSE_CFG_INT_STS) && timeout--)
+-			;
++		/* Saturate the countdown so the exhaustion check can fire. */
++		while (timeout && !(sys_r32(EFUSE_CONFIG) & EFUSE_CFG_INT_STS))
++			timeout--;
+ 		if (!timeout) {
+ 			pr_warn("rtl8198c-eth: efuse read timeout on port %d\n", i);
+ 			return;
+@@ -334,21 +408,30 @@ void rtl8198c_switch_gphy_init(void)
+  *   echo 0 > phy_power        -> power all ports back up
+  * debugfs "green": on|off
+  */
+-static u32 phy_bmcr(u32 port)
++static int phy_bmcr(u32 port)
+ {
+ 	u32 phy = rtl8198c_port_phy_id(port);
+ 
+-	rtl8198c_mdio_read(phy, MII_BMCR);	/* a read after a write can be stale */
++	int ret = rtl8198c_mdio_read(phy, MII_BMCR);
++
++	/* A successful read after a write can be stale. */
++	if (ret < 0)
++		return ret;
+ 	return rtl8198c_mdio_read(phy, MII_BMCR);
+ }
+ 
+-static u32 phy_power_get(void)
++static int phy_power_get(void)
+ {
+ 	u32 port, mask = 0;
+ 
+-	for (port = 0; port < ETH_PORTS; port++)
+-		if (phy_bmcr(port) & BMCR_PDOWN)
++	for (port = 0; port < ETH_PORTS; port++) {
++		int bmcr = phy_bmcr(port);
++
++		if (bmcr < 0)
++			return bmcr;
++		if (bmcr & BMCR_PDOWN)
+ 			mask |= BIT(port);
++	}
+ 	return mask;
+ }
+ 
+@@ -358,30 +441,41 @@ static u32 phy_power_get(void)
+  * PCRP is put into force mode with link polling while the PHY is off, and
+  * force mode is cleared again on power-up.
+  */
+-static void phy_power_set(u32 port, bool down)
++static int phy_power_set(u32 port, bool down)
+ {
+ 	u32 phy = rtl8198c_port_phy_id(port);
+-	u16 bmcr = phy_bmcr(port);
+-	u32 pcrp = sys_r32(PCRP0 + port * 4);
++	int bmcr = phy_bmcr(port);
++	u32 pcrp;
++	int ret;
++
++	if (bmcr < 0)
++		return bmcr;
++	pcrp = sys_r32(PCRP0 + port * 4);
+ 
+ 	if (down) {
+ 		pcrp |= PCRP_EN_FORCE_MODE | PCRP_POLL_LINK;
+ 		pcrp &= ~PCRP_FORCE_LINK;
+-		sys_w32(PCRP0 + port * 4, pcrp);
+ 		bmcr |= BMCR_PDOWN;
+ 	} else {
+ 		bmcr &= ~BMCR_PDOWN;
+ 	}
+-	rtl8198c_mdio_write(phy, MII_BMCR, bmcr);
+-	if (!down) {
++	/* Update the MAC only after the PHY accepted the change. */
++	ret = rtl8198c_mdio_write(phy, MII_BMCR, bmcr);
++	if (ret)
++		return ret;
++	if (!down)
+ 		pcrp &= ~(PCRP_EN_FORCE_MODE | PCRP_POLL_LINK);
+-		sys_w32(PCRP0 + port * 4, pcrp);
+-	}
++	sys_w32(PCRP0 + port * 4, pcrp);
++	return 0;
+ }
+ 
+ static int phy_power_show(struct seq_file *s, void *unused)
+ {
+-	seq_printf(s, "0x%02x\n", phy_power_get());
++	int mask = phy_power_get();
++
++	if (mask < 0)
++		return mask;
++	seq_printf(s, "0x%02x\n", mask);
+ 	return 0;
+ }
+ 
+@@ -402,8 +496,12 @@ static ssize_t phy_power_write(struct file *filp, const char __user *buf,
+ 	if (sscanf(kbuf, "%x", &mask) != 1 || mask > 0x1F)
+ 		return -EINVAL;
+ 
+-	for (port = 0; port < ETH_PORTS; port++)
+-		phy_power_set(port, !!(mask & BIT(port)));
++	for (port = 0; port < ETH_PORTS; port++) {
++		int ret = phy_power_set(port, !!(mask & BIT(port)));
++
++		if (ret)
++			return ret;
++	}
+ 	return len;
+ }
+ 
+@@ -429,6 +527,8 @@ static ssize_t green_write(struct file *filp, const char __user *buf,
+ 	struct rtl8198c_eth *eth = filp->f_inode->i_private;
+ 	char kbuf[8];
+ 	ssize_t len;
++	bool on;
++	int ret;
+ 
+ 	len = simple_write_to_buffer(kbuf, sizeof(kbuf) - 1, ppos, buf, count);
+ 	if (len <= 0)
+@@ -437,12 +537,15 @@ static ssize_t green_write(struct file *filp, const char __user *buf,
+ 	if (kbuf[len - 1] == '\n')
+ 		kbuf[len - 1] = '\0';
+ 	if (!strcmp(kbuf, "on"))
+-		eth->green_enabled = true;
++		on = true;
+ 	else if (!strcmp(kbuf, "off"))
+-		eth->green_enabled = false;
++		on = false;
+ 	else
+ 		return -EINVAL;
+-	green_set(eth->green_enabled);
++	ret = green_set(on);
++	if (ret)
++		return ret;
++	eth->green_enabled = on;
+ 	return len;
+ }
+ 
+@@ -460,17 +563,6 @@ static const struct file_operations green_fops = {
+  * report that port's link.  The driver has no carrier state of its own, so
+  * a port without a cable reports unknown speed and duplex.
+  */
+-static int eth_port_linked(u32 port)
+-{
+-	return !!(rtl8198c_mdio_read(rtl8198c_port_phy_id(port), MII_BMSR) & BMSR_LSTATUS);
+-}
+-
+-static int eth_port_is_gigabit(u32 port)
+-{
+-	return !!(rtl8198c_mdio_read(rtl8198c_port_phy_id(port), MII_STAT1000) &
+-		  STAT1000_LOCAL_RX_OK);
+-}
+-
+ /* Report every port's link to its netdev.  Called when a port opens and from
+  * the NAPI poll after LINK_CHANGE_IP; the switch only interrupts on a
+  * transition and PSRP already holds the answer, so no MDIO is needed.  A
+@@ -482,7 +574,8 @@ void rtl8198c_link_update(struct rtl8198c_eth *eth)
+ 	for (i = 0; i < ETH_PORTS; i++) {
+ 		struct net_device *dev = eth->netdev[i];
+ 
+-		if (!dev)
++		/* NAPI can report link changes with all ports closed. */
++		if (!dev || !netif_running(dev))
+ 			continue;
+ 		if (sys_r32(PSRP0 + i * 4) & PSRP_LINK_UP)
+ 			netif_carrier_on(dev);
+@@ -493,7 +586,7 @@ void rtl8198c_link_update(struct rtl8198c_eth *eth)
+ 
+ /* PHY advertisement for the requested link modes (10/100 in reg 4,
+  * 1000BASE-T in reg 9) plus the matching PCRP advertisement bits. */
+-static void eth_port_advertise(u32 port, unsigned long *modes, u32 *pcrp_bits)
++static int eth_port_advertise(u32 port, unsigned long *modes, u32 *pcrp_bits)
+ {
+ 	u32 phy = rtl8198c_port_phy_id(port);
+ 	u16 adv = ADVERTISE_CSMA, ctrl1000 = 0;
+@@ -524,12 +617,15 @@ static void eth_port_advertise(u32 port, unsigned long *modes, u32 *pcrp_bits)
+ 			ADVERTISE_10FULL | ADVERTISE_100HALF | ADVERTISE_100FULL,
+ 			ctrl1000 |= ADVERTISE_1000FULL;
+ 
+-	rtl8198c_mdio_write(phy, MII_ADVERTISE, adv);
+-	rtl8198c_mdio_write(phy, MII_CTRL1000, ctrl1000);
++	/* Do not restart autonegotiation after a failed advertisement. */
++	if (rtl8198c_mdio_write(phy, MII_ADVERTISE, adv) ||
++	    rtl8198c_mdio_write(phy, MII_CTRL1000, ctrl1000))
++		return -ETIMEDOUT;
+ 	*pcrp_bits = bits;
++	return 0;
+ }
+ 
+-static void eth_link_ksettings(struct net_device *dev, u32 speed, u32 duplex,
++static int eth_link_ksettings(struct net_device *dev, u32 speed, u32 duplex,
+ 			       bool autoneg, const unsigned long *modes)
+ {
+ 	struct rtl8198c_port *p = netdev_priv(dev);
+@@ -537,17 +633,22 @@ static void eth_link_ksettings(struct net_device *dev, u32 speed, u32 duplex,
+ 	u32 phy = rtl8198c_port_phy_id(port);
+ 	u32 pcrp = sys_r32(PCRP0 + port * 4);
+ 	u16 bmcr;
++	int ret;
+ 
+ 	if (autoneg) {
+ 		u32 bits;
+ 
+-		eth_port_advertise(port, (unsigned long *)modes, &bits);
++		ret = eth_port_advertise(port, (unsigned long *)modes, &bits);
++		if (ret)
++			return ret;
++		bmcr = BMCR_ANENABLE | BMCR_ANRESTART;
++		ret = rtl8198c_mdio_write(phy, MII_BMCR, bmcr);
++		if (ret)
++			return ret;
+ 		pcrp &= ~(PCRP_EN_FORCE_MODE | NWAY_ABILITY_ALL);
+ 		pcrp |= bits;
+ 		sys_w32(PCRP0 + port * 4, pcrp);
+-		bmcr = BMCR_ANENABLE | BMCR_ANRESTART;
+-		rtl8198c_mdio_write(phy, MII_BMCR, bmcr);
+-		return;
++		return 0;
+ 	}
+ 
+ 	pcrp |= PCRP_EN_FORCE_MODE | PCRP_FORCE_LINK;
+@@ -565,14 +666,17 @@ static void eth_link_ksettings(struct net_device *dev, u32 speed, u32 duplex,
+ 	}
+ 	if (duplex == DUPLEX_FULL)
+ 		pcrp |= PCRP_FORCE_DUPLEX_FULL;
+-	sys_w32(PCRP0 + port * 4, pcrp);
+ 
+ 	bmcr = 0;
+ 	if (speed == SPEED_100 || speed == SPEED_1000)
+ 		bmcr |= BMCR_SPEED100;	/* no-op for 1000BASE-T */
+ 	if (duplex == DUPLEX_FULL)
+ 		bmcr |= BMCR_FULLDPLX;
+-	rtl8198c_mdio_write(phy, MII_BMCR, bmcr);
++	ret = rtl8198c_mdio_write(phy, MII_BMCR, bmcr);
++	if (ret)
++		return ret;
++	sys_w32(PCRP0 + port * 4, pcrp);
++	return 0;
+ }
+ 
+ int rtl8198c_ethtool_get_link_ksettings(struct net_device *dev,
+@@ -580,6 +684,8 @@ int rtl8198c_ethtool_get_link_ksettings(struct net_device *dev,
+ {
+ 	struct rtl8198c_port *p = netdev_priv(dev);
+ 	u32 port = p->port;
++	u32 phy = rtl8198c_port_phy_id(port);
++	int status;
+ 
+ 	ethtool_link_ksettings_zero_link_mode(cmd, supported);
+ 	ethtool_link_ksettings_zero_link_mode(cmd, advertising);
+@@ -602,9 +708,15 @@ int rtl8198c_ethtool_get_link_ksettings(struct net_device *dev,
+ 	/* 1G is detectable (STAT1000 bit 13); a 10M link is not
+ 	 * distinguishable from 100M by a standard register, so report 100
+ 	 * for anything that is not 1G. */
+-	if (eth_port_linked(port)) {
+-		cmd->base.speed = eth_port_is_gigabit(port) ? SPEED_1000 :
+-				  SPEED_100;
++	status = rtl8198c_mdio_read(phy, MII_BMSR);
++	if (status < 0)
++		return status;
++	if (status & BMSR_LSTATUS) {
++		status = rtl8198c_mdio_read(phy, MII_STAT1000);
++		if (status < 0)
++			return status;
++		cmd->base.speed = status & STAT1000_LOCAL_RX_OK ?
++				  SPEED_1000 : SPEED_100;
+ 		cmd->base.duplex = DUPLEX_FULL;
+ 	} else {
+ 		cmd->base.speed = SPEED_UNKNOWN;
+@@ -626,18 +738,16 @@ int rtl8198c_ethtool_set_link_ksettings(struct net_device *dev,
+ 		    cmd->base.speed != SPEED_1000)
+ 			return -EINVAL;
+ 	}
+-	eth_link_ksettings(dev, cmd->base.speed, cmd->base.duplex, autoneg,
+-			   cmd->link_modes.advertising);
+-	return 0;
++	return eth_link_ksettings(dev, cmd->base.speed, cmd->base.duplex,
++				  autoneg, cmd->link_modes.advertising);
+ }
+ 
+ int rtl8198c_ethtool_nway_reset(struct net_device *dev)
+ {
+ 	struct rtl8198c_port *p = netdev_priv(dev);
+ 
+-	rtl8198c_mdio_write(rtl8198c_port_phy_id(p->port), MII_BMCR,
+-			   BMCR_ANENABLE | BMCR_ANRESTART);
+-	return 0;
++	return rtl8198c_mdio_write(rtl8198c_port_phy_id(p->port), MII_BMCR,
++				   BMCR_ANENABLE | BMCR_ANRESTART);
+ }
+ 
+ /* The debugfs knobs this block owns; the registration itself is central so
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_regs.h b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_regs.h
+index 0e5b4764fe..02fa6243cc 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_regs.h
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_regs.h
+@@ -337,19 +337,10 @@
+ #define RX_RINGS		6
+ #define RX_RING_SIZE		RING_SIZE
+ #define JUMBO_MTU		9000
+-/* One frame per RX buffer: the legacy engine is not given scatter-gather
+- * here, so the buffer has to hold the largest frame plus CRC.  Each buffer
+- * is an skb head, so the frame reaches the stack without a copy.  The size
+- * follows the largest port MTU: a 2 KB buffer covers a 1500-MTU frame and
+- * napi_alloc_skb() can serve it from the page-fragment cache, while 10 KB
+- * is a kmalloc per frame. */
++/* One RX buffer must cover the full CPU frame including FCS. */
+ #define MBUF_BUF_SIZE		10240	/* jumbo buffer */
+ #define RX_BUF_MIN		2048
+ #define RX_BUF_SLACK		64	/* header, CRC, VLAN tag */
+-/* Spare mbufs per TX descriptor for scatter-gather.  One chain per slot
+- * (not one shared pool) so a descriptor's fragments can never collide
+- * with another's, and MAX_SKB_FRAGS covers the largest non-linear skb. */
+-#define TX_SG_MBUF		MAX_SKB_FRAGS
+ 
+ /* ===== Legacy pkthdr/mbuf descriptor format ===== */
+ 
+diff --git a/target/linux/realtek/patches-6.18/905-rtl8198c-dma-sync-and-kconfig.patch b/target/linux/realtek/patches-6.18/905-rtl8198c-dma-sync-and-kconfig.patch
+new file mode 100644
+index 0000000000..390d85638e
+--- /dev/null
++++ b/target/linux/realtek/patches-6.18/905-rtl8198c-dma-sync-and-kconfig.patch
+@@ -0,0 +1,61 @@
++From: Codex (OpenAI) <noreply@openai.com>
++Subject: MIPS, net: RTL8198C: finish noncoherent RX sync, driver as a choice
++
++The kernel parts of the round 21 series; the driver itself is in files-6.18.
++- dma-noncoherent.c: drop stale lines after reception on the 1074Kc too.
++- NET_RTL8198C becomes a normal tristate option, y by default.
++
++Written by Codex (OpenAI, gpt-6.2-sol), reviewed by Claude (Anthropic,
++Opus 5.6). Source: patches 1 and 5 of the series in the workbench.
++---
++diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
++index 48a4a8b..58c668a 100644
++--- a/arch/mips/Kconfig
+++++ b/arch/mips/Kconfig
++@@ -1122,7 +1122,6 @@ config RTL8198C
++ 	select MIPS_EXTERNAL_TIMER
++ 	select HAVE_PCI
++ 	select PCI_DRIVERS_GENERIC
++-	select NET_RTL8198C
++ 
++ source "arch/mips/alchemy/Kconfig"
++ source "arch/mips/ath25/Kconfig"
++diff --git a/arch/mips/mm/dma-noncoherent.c b/arch/mips/mm/dma-noncoherent.c
++index ab4f2a7..fe0c01f 100644
++--- a/arch/mips/mm/dma-noncoherent.c
+++++ b/arch/mips/mm/dma-noncoherent.c
++@@ -27,6 +27,11 @@
++  */
++ static inline bool cpu_needs_post_dma_flush(void)
++ {
+++	/* The RTL8198C's outer cache can serve a stale RX line. Do the
+++	 * CPU-side invalidate even when this 1074K reports no MAARs. */
+++	if (IS_ENABLED(CONFIG_RTL8198C) && boot_cpu_type() == CPU_1074K)
+++		return true;
+++
++ 	switch (boot_cpu_type()) {
++ 	case CPU_R10000:
++ 	case CPU_R12000:
++diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
++index 2749c13..243889a 100644
++--- a/drivers/net/Kconfig
+++++ b/drivers/net/Kconfig
++@@ -4,12 +4,13 @@
++ #
++ 
++ config NET_RTL8198C
++-	bool
+++	tristate "Realtek RTL8198C Ethernet"
+++	depends on RTL8198C && NETDEVICES && ETHERNET && INET && NET_SWITCHDEV
+++	default y
++ 	help
++-	  Platform GMAC driver for Realtek RTL8198C SoC.
++-	  Selected automatically by RTL8198C platform support.
++-	  Defined here (not in ethernet/) to avoid the if ETHERNET
++-	  gate pulling in NETDEVICES/NET when selected.
+++	  Platform Ethernet driver for the Realtek RTL8198C SoC.
+++	  Choose M to build rtl8198c_eth. After the first successful port
+++	  open, the module stays pinned because DMA idle is unverified.
++ 
++ menuconfig NETDEVICES
++ 	default y if UML

@@ -2,6 +2,22 @@
 
 Newest first. All versions are test versions. [한국어](#한국어)
 
+## test-2026-12-28
+
+- **5 GHz stays with 802.11ac at 40 MHz, also as a client of an 80 MHz network.** The router tells the access point that it receives 40 MHz only. Before, a client had to use 80 MHz, where the receiver of this board goes deaf at random, or fall back to 802.11n. With 40 MHz: no drop in 7 of 7 starts, and ten minutes at 105 Mbit/s without a break.
+- **The driver no longer offers 80 MHz on this board.** Set the width to 40 MHz **before** the update. What a saved width of 80 MHz does now was not tested; 5 GHz may stay off.
+- **Wired driver: new memory handling** (`patches/0010`). The first version of it, never published, held more and more memory; that is fixed. Measured in short tests, a full day is still to come.
+- **Second-level cache, optional and off at first:** [docs/l2-cache.md](docs/l2-cache.md).
+- `kexec` is part of the image.
+
+Tested by the author: as a wireless bridge, and for about ten minutes as an access point with one MacBook beside it, 227 to 253 Mbit/s down and 177 to 266 up through WAN. **Not tested:** longer use as an access point, several devices, 2.4 GHz speed with this version, a direct update from `test-2026-12-27` (the author's router went over versions in between), the fallback to 802.11n. This version is less than a day old.
+
+Known problems:
+
+- After an update the second-level cache is off until you give `l2-cache on` again.
+- When 5 GHz is switched off and on, the wired network can answer up to about 50 ms late for a moment.
+- For the update itself: [read this first](docs/install.md#updates).
+
 ## test-2026-12-27
 
 - **5 GHz no longer uses frames that have not fully arrived.** The chip can announce a frame shortly before it is in memory. The driver noticed that (`failed to check dma status` in the log) but read the frame all the same. Now it waits until the frame is there.
@@ -61,6 +77,22 @@ First public version.
 ---
 
 ## 한국어
+
+### test-2026-12-28
+
+- **5GHz가 40MHz에서도 Wi-Fi 5(802.11ac)를 그대로 씁니다. 80MHz로 켜진 집 공유기에 붙을 때도 됩니다.** 접속할 때 "나한테는 40MHz로만 보내 달라"고 알립니다. 전에는 80MHz로 붙어야 했는데, 그러면 이 기계의 수신부가 불규칙하게 먹통이 됐습니다. 아니면 Wi-Fi 4로 내려가야 했습니다. 40MHz로는 일곱 번 켜서 일곱 번 다 끊기지 않았고, 10분 동안 105Mbps를 쉬지 않고 받았습니다.
+- **드라이버가 이 공유기에서 80MHz를 더는 쓰지 않습니다.** **업데이트하기 전에** 폭을 40MHz로 바꾸세요. 80MHz로 저장된 채 올리면 어떻게 되는지는 시험하지 않았습니다. 5GHz가 안 켜질 수도 있습니다.
+- **유선 드라이버의 메모리 처리를 새로 짰습니다**(`patches/0010`). 공개하지 않은 첫 버전은 메모리를 점점 더 붙잡고 있었는데, 고쳤습니다. 짧은 시험으로 확인했고 하루 넘게 켜 두고 재는 것은 아직입니다.
+- **L2 캐시를 켤 수 있습니다.** 처음에는 꺼져 있습니다. [docs/l2-cache.md](docs/l2-cache.md)
+- `kexec`가 들어 있습니다.
+
+확인한 것: 무선 브리지로 썼고, 공유기(AP)로는 맥북 한 대를 바로 옆에 두고 10분쯤 써 봤습니다. WAN을 거쳐 내려받기 227~253, 올리기 177~266Mbps였습니다. **시험하지 않은 것:** 공유기로 오래 쓰기, 여러 기기, 이 버전의 2.4GHz 속도, `test-2026-12-27`에서 바로 올리는 업데이트(제 공유기는 중간 버전들을 거쳤습니다), Wi-Fi 4로 내려가는 경우. 만든 지 하루도 안 된 버전입니다.
+
+알려진 문제:
+
+- 업데이트하면 L2 캐시가 꺼집니다. `l2-cache on`을 다시 입력하세요.
+- 5GHz를 껐다 켤 때 유선 응답이 잠깐 0.05초쯤 늦어질 수 있습니다.
+- 업데이트 방법은 [먼저 읽어 주세요](docs/install.md#updates).
 
 ### test-2026-12-27
 

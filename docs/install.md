@@ -119,7 +119,7 @@ python3 $T/set_default.py stock backup/full-1.bin
 
 From now on, normally no wires. **But keep the serial console within reach:** on 2026-12-26 one of the author's updates stopped in the middle, cause unknown. The loader rejected slot 2 and started the stock firmware, and OpenWrt had to be written again as in step 4. No other update failed.
 
-Do not use the web page or plain `sysupgrade`. `tools/update.sh` takes the Wi-Fi drivers out of memory before anything is written. The author's last four updates were done in this way. The script here is a general form of the one used then and has not run on hardware in this form.
+Do not use the web page or plain `sysupgrade`. `tools/update.sh` takes the Wi-Fi drivers out of memory before anything is written. The author's updates since then were done in this way. The script here is a general form of the one used then and has not run on hardware in this form.
 
 ```bash
 scp -O NEW-sysupgrade.tar $T/update.sh root@192.168.77.1:/tmp/

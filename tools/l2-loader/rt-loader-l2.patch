@@ -1,0 +1,546 @@
+diff -ruN a/Makefile b/Makefile
+--- a/Makefile	2026-12-28 19:32:09.605829913 -0500
++++ b/Makefile	2026-12-27 20:46:32.000000000 -0500
+@@ -86,6 +86,13 @@
+ 
+ SOURCES		= src/startup.S src/main.c src/board.c src/memory.c src/unlzma.c
+ 
++ifeq ($(RTL8198C_L2),1)
++  SOURCES	+= src/l2-rtl8198c.S
++  CFLAGS	+= -DRTL8198C_L2
++  ASFLAGS	+= -DRTL8198C_L2
++  BUILD_DIR	?= build-l2
++endif
++
+ BUILD_DIR	?= build
+ 
+ IMAGE_OBJ	:= $(BUILD_DIR)/image.o
+diff -ruN a/include/l2-rtl8198c.h b/include/l2-rtl8198c.h
+--- a/include/l2-rtl8198c.h	1969-12-31 19:00:00.000000000 -0500
++++ b/include/l2-rtl8198c.h	2026-12-27 20:46:32.000000000 -0500
+@@ -0,0 +1,24 @@
++#ifndef RTL8198C_L2_H
++#define RTL8198C_L2_H
++
++#ifdef RTL8198C_L2
++#define L2_CONFIG_ON		0x80000547
++#define L2_CONFIG_BYPASS	0x80001507
++#define L2_BYPASS_BIT		0x1000
++
++#define L2_DRAIN		0
++#define L2_ENABLE		1
++#define L2_JUMP			2
++
++#define L2_ENABLE_OK		0
++#define L2_ENABLE_CONFIG_FAILED	1
++#define L2_ENABLE_PATTERN_FAILED 2
++#define L2_ENABLE_ZERO_FAILED	3
++
++#ifndef __ASSEMBLER__
++unsigned int rtl8198c_cache(unsigned int action, const void *entry,
++			    const unsigned long args[4]);
++void rtl8198c_halt(void) __attribute__((noreturn));
++#endif
++#endif
++#endif
+diff -ruN a/src/board.c b/src/board.c
+--- a/src/board.c	2026-12-28 19:32:09.605520326 -0500
++++ b/src/board.c	2026-12-27 20:46:32.000000000 -0500
+@@ -32,7 +32,16 @@
+ 
+ void board_putchar(int ch, void *ctx)
+ {
++#ifdef RTL8198C_L2
++	unsigned int polls = 10000;
++
++	while (!(ioread32(UART_LINE_STATUS_REG) & UART_TX_READY)) {
++		if (!--polls)
++			return;
++	}
++#else
+ 	while (!(ioread32(UART_LINE_STATUS_REG) & UART_TX_READY));
++#endif
+ 	iowrite32(((int)ch) << 24, UART_BUFFER_REG);
+ 
+ 	if (ch == '\n')
+diff -ruN a/src/l2-rtl8198c.S b/src/l2-rtl8198c.S
+--- a/src/l2-rtl8198c.S	1969-12-31 19:00:00.000000000 -0500
++++ b/src/l2-rtl8198c.S	2026-12-27 20:54:08.000000000 -0500
+@@ -0,0 +1,258 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#include "l2-rtl8198c.h"
++
++#ifdef RTL8198C_L2
++#define L2_BYTES		0x80000
++#define L1_COVER		0x10000
++#define CACHE_LINE		32
++#define ERRCTL_WST_SPR		0x30000000
++#define L2_TAG_MASK		0xfffc00e0
++#define CONFIG_POLLS		1024
++
++#define INDEX_INVALIDATE_I	0x00
++#define INDEX_WB_INV_D		0x01
++#define INDEX_WB_INV_SD		0x03
++#define INDEX_LOAD_TAG_SD	0x07
++#define INDEX_STORE_TAG_SD	0x0b
++#define HIT_WB_INV_SD		0x17
++
++	.text
++	.set push
++	.set noreorder
++	.set mips32r2
++
++	/* Config1 IL and DL encode line size as 2 << field for this core. */
++	.macro l1_sweep op, field
++	mfc0	$t2, $16, 1
++	ext	$t2, $t2, \field, 3
++	li	$t3, 2
++	sllv	$t2, $t3, $t2
++	lui	$t0, 0x8000
++	li	$t1, (0x80000000 + L1_COVER)
++1:	cache	\op, 0($t0)
++	addu	$t0, $t0, $t2
++	bne	$t0, $t1, 1b
++	 nop
++	sync
++	.endm
++
++	.macro l2_begin
++	lui	$t0, 0x8000
++	li	$t1, (0x80000000 + L2_BYTES)
++	.endm
++
++	.macro l2_next target
++	addiu	$t0, $t0, CACHE_LINE
++	bne	$t0, $t1, \target
++	 nop
++	.endm
++
++	/* Keep only the index bits in the tag, with valid, dirty and lock clear. */
++	.macro tag_pattern
++	sll	$t2, $t0, 13
++	lui	$t3, 0xa5a4
++	xor	$t2, $t2, $t3
++	.endm
++
++	.macro tag_pass read, zero, failed
++	l2_begin
++	li	$t4, L2_TAG_MASK
++1:
++	.if \zero
++	move	$t2, $zero
++	.else
++	tag_pattern
++	.endif
++	.if \read
++	/* Flip an implemented tag bit so a no-op cannot match this index. */
++	lui	$t3, 0x0004
++	xor	$t3, $t2, $t3
++	mtc0	$t3, $28, 4
++	ehb
++	cache	INDEX_LOAD_TAG_SD, 0($t0)
++	ehb
++	mfc0	$t3, $28, 4
++	xor	$t3, $t3, $t2
++	and	$t3, $t3, $t4
++	bnez	$t3, \failed
++	 nop
++	.else
++	mtc0	$t2, $28, 4
++	ehb
++	cache	INDEX_STORE_TAG_SD, 0($t0)
++	.endif
++	l2_next 1b
++	sync
++	.endm
++
++	.macro wait_config expected, failed
++	li	$t0, \expected
++	li	$t1, CONFIG_POLLS
++1:	mfc0	$t2, $16, 2
++	beq	$t2, $t0, 2f
++	 addiu	$t1, $t1, -1
++	bnez	$t1, 1b
++	 nop
++	b	\failed
++	 nop
++2:
++	.endm
++
++	.globl rtl8198c_cache
++	.ent rtl8198c_cache
++rtl8198c_cache:
++	move	$t8, $ra
++	move	$t6, $a0
++	move	$t9, $a1
++	move	$v0, $zero
++	li	$t0, L2_JUMP
++	bne	$t6, $t0, 1f
++	 move	$t0, $a2
++	lw	$a0, 0($t0)
++	lw	$a1, 4($t0)
++	lw	$a2, 8($t0)
++	lw	$a3, 12($t0)
++1:	mfc0	$t5, $16, 2
++	mfc0	$t7, $26, 0
++	li	$t0, ~ERRCTL_WST_SPR
++	and	$t0, $t7, $t0
++	mtc0	$t0, $26, 0
++	ehb
++	l1_sweep INDEX_WB_INV_D, 10
++
++	li	$t0, L2_CONFIG_ON
++	beq	$t5, $t0, .Llocate
++	 nop
++	/* Preserve unexpected configurations and do primary maintenance only. */
++	li	$t0, L2_CONFIG_BYPASS
++	bne	$t5, $t0, .Lfinish
++	 nop
++.Llocate:
++	bal	.Lanchor
++	 nop
++.Lanchor:
++	addiu	$t0, $ra, (.Luncached - .Lanchor)
++	lui	$t1, 0x2000
++	or	$v1, $t0, $t1
++	li	$t2, L2_CONFIG_BYPASS
++	beq	$t5, $t2, .Lenter_uncached
++	 nop
++	/* A warm kexec may have published the new code only to unified L2. */
++	addiu	$t1, $ra, (.Luncached_end - .Lanchor)
++	li	$t2, -CACHE_LINE
++	and	$t0, $t0, $t2
++1:	cache	HIT_WB_INV_SD, 0($t0)
++	addiu	$t0, $t0, CACHE_LINE
++	sltu	$t2, $t0, $t1
++	bnez	$t2, 1b
++	 nop
++	sync
++.Lenter_uncached:
++	jr.hb	$v1
++	 nop
++
++.Luncached:
++	li	$t0, L2_CONFIG_ON
++	bne	$t5, $t0, .Lafter_drain
++	 nop
++	l2_begin
++1:	cache	INDEX_WB_INV_SD, 0($t0)
++	l2_next 1b
++	sync
++.Lafter_drain:
++	li	$t0, L2_ENABLE
++	bne	$t6, $t0, .Lfinish
++	 nop
++	li	$t0, L2_CONFIG_ON
++	beq	$t5, $t0, .Lcheck_config
++	 li	$t0, ~L2_BYPASS_BIT
++	and	$t0, $t5, $t0
++	mtc0	$t0, $16, 2
++	ehb
++	sync
++.Lcheck_config:
++	wait_config L2_CONFIG_ON, .Lbad_config
++	tag_pass 0, 0, .Lbad_pattern
++	tag_pass 1, 0, .Lbad_pattern
++	tag_pass 0, 1, .Lbad_zero
++	tag_pass 1, 1, .Lbad_zero
++	wait_config L2_CONFIG_ON, .Lbad_config
++	b	.Lfinish
++	 nop
++
++.Lbad_config:
++	b	.Lrollback
++	 li	$v0, L2_ENABLE_CONFIG_FAILED
++.Lbad_pattern:
++	b	.Lrollback
++	 li	$v0, L2_ENABLE_PATTERN_FAILED
++.Lbad_zero:
++	li	$v0, L2_ENABLE_ZERO_FAILED
++.Lrollback:
++	/* No cached allocations since the drain. Do not write suspect tags back. */
++	li	$t0, L2_CONFIG_BYPASS
++	mtc0	$t0, $16, 2
++	ehb
++	sync
++	wait_config L2_CONFIG_BYPASS, .Lrollback_failed
++.Lfinish:
++	l1_sweep INDEX_INVALIDATE_I, 19
++	mtc0	$t7, $26, 0
++	ehb
++	move	$ra, $t8
++	li	$t0, L2_JUMP
++	bne	$t6, $t0, 1f
++	 nop
++	jr.hb	$t9
++	 nop
++1:	jr.hb	$ra
++	 nop
++
++.Lrollback_failed:
++	mtc0	$t7, $26, 0
++	ehb
++	bal	.Luart_pc
++	 nop
++.Luart_pc:
++	addiu	$t0, $ra, (.Lrollback_message - .Luart_pc)
++	lui	$t1, 0xb800
++	lui	$t2, 0x2000
++1:	lbu	$t3, 0($t0)
++	beqz	$t3, .Lhalt
++	 li	$t4, 10000
++2:	lw	$t5, 0x2014($t1)
++	and	$t5, $t5, $t2
++	bnez	$t5, 3f
++	 addiu	$t4, $t4, -1
++	bnez	$t4, 2b
++	 nop
++	b	1b
++	 addiu	$t0, $t0, 1
++3:	sll	$t3, $t3, 24
++	sw	$t3, 0x2000($t1)
++	b	1b
++	 addiu	$t0, $t0, 1
++.Lhalt:
++	b	.Lhalt
++	 nop
++.Lrollback_message:
++	.asciz "L2: bypass rollback failed; halted\r\n"
++	.align 2
++.Luncached_end:
++	.end rtl8198c_cache
++
++	/* The relocation handoff already published the halt loop to DRAM. */
++	.globl rtl8198c_halt
++	.ent rtl8198c_halt
++rtl8198c_halt:
++	bal	1f
++	 nop
++1:	addiu	$t0, $ra, (.Lhalt - 1b)
++	lui	$t1, 0x2000
++	or	$t0, $t0, $t1
++	sync
++	jr.hb	$t0
++	 nop
++	.end rtl8198c_halt
++	.set pop
++#endif
+diff -ruN a/src/main.c b/src/main.c
+--- a/src/main.c	2026-12-28 19:32:09.605610244 -0500
++++ b/src/main.c	2026-12-27 20:57:32.000000000 -0500
+@@ -13,6 +13,9 @@
+ #include <stdbool.h>
+ #include "board.h"
+ #include "globals.h"
++#ifdef RTL8198C_L2
++#include "l2-rtl8198c.h"
++#endif
+ #include "memory.h"
+ 
+ #define NANOPRINTF_USE_FIELD_WIDTH_FORMAT_SPECIFIERS	1
+@@ -40,6 +43,147 @@
+ typedef void (*entry_func_t)(unsigned long reg_a0, unsigned long reg_a1,
+ 			     unsigned long reg_a2, unsigned long reg_a3);
+ 
++#ifdef RTL8198C_L2
++#define L2_TEST_START	0x83000000UL
++#define L2_TEST_SIZE	0x00200000UL
++#define L2_TEST_END	(L2_TEST_START + L2_TEST_SIZE)
++#define KSEG1_ALIAS	0x20000000UL
++
++static size_t kernel_len;
++
++static unsigned int read_config2(void)
++{
++	unsigned int config2;
++
++	__asm__ volatile(".set push\n\t"
++			 ".set mips32r2\n\t"
++			 "mfc0 %0, $16, 2\n\t"
++			 ".set pop" : "=r"(config2));
++	return config2;
++}
++
++static bool l2_known_config(unsigned int config2)
++{
++	return config2 == L2_CONFIG_BYPASS || config2 == L2_CONFIG_ON;
++}
++
++static void l2_jump(void *entry, const unsigned long args[4])
++	__attribute__((noreturn));
++
++static void l2_jump(void *entry, const unsigned long args[4])
++{
++	rtl8198c_cache(L2_JUMP, entry, args);
++	__builtin_unreachable();
++}
++
++/* Cover the whole kernel, including the trailing bytes of its appended DTB. */
++static unsigned int kernel_sum(unsigned long start)
++{
++	const volatile unsigned int *words = (const volatile unsigned int *)start;
++	const volatile unsigned char *tail;
++	unsigned int sum = 0;
++	size_t nwords = kernel_len / sizeof(*words);
++
++	for (size_t i = 0; i < nwords; i++)
++		sum = ((sum << 1) | (sum >> 31)) + words[i];
++	tail = (const volatile unsigned char *)(words + nwords);
++	for (size_t i = 0; i < kernel_len % sizeof(*words); i++)
++		sum = ((sum << 1) | (sum >> 31)) + tail[i];
++	return sum;
++}
++
++static bool l2_check_layout(unsigned long kernel, const unsigned long args[4])
++{
++	unsigned long loader = (unsigned long)_my_load_addr;
++	unsigned long input = (unsigned long)_kernel_data_addr;
++	unsigned long ram = board_get_memory();
++
++	for (int i = 0; i < 4; i++) {
++		unsigned long addr = args[i] & ~KSEG1_ALIAS;
++
++		if (addr >= L2_TEST_START && addr < L2_TEST_END)
++			return false;
++	}
++
++	/* The supported layout places the kernel below scratch and the loader above it. */
++	if (ram < L2_TEST_END - KSEG0 || loader < L2_TEST_END ||
++	    kernel < KSEG0 || kernel >= L2_TEST_START || (kernel & 3) ||
++	    !kernel_len || kernel_len > L2_TEST_START - kernel ||
++	    _kernel_data_size <= 0 ||
++	    (input < L2_TEST_END &&
++	     (input >= L2_TEST_START ||
++	      (unsigned long)_kernel_data_size > L2_TEST_START - input)))
++		return false;
++	return true;
++}
++
++static void l2_start_and_check(unsigned long kernel, const unsigned long args[4])
++{
++	volatile unsigned int *cached = (volatile unsigned int *)L2_TEST_START;
++	const volatile unsigned int *raw =
++		(const volatile unsigned int *)(L2_TEST_START | KSEG1_ALIAS);
++	unsigned long raw_kernel = kernel | KSEG1_ALIAS;
++	unsigned int config2 = read_config2();
++	unsigned int before, after_cached, after_raw, result;
++	const char *view;
++	unsigned int word;
++
++	if (!l2_known_config(config2)) {
++		printf("L2: unexpected Config2 %08x; keeping cache configuration\n", config2);
++		return;
++	}
++
++	if (!l2_check_layout(kernel, args)) {
++		printf("L2: invalid RAM test layout; booting with Config2 %08x\n", config2);
++		return;
++	}
++	rtl8198c_cache(L2_DRAIN, NULL, NULL);
++	before = kernel_sum(raw_kernel);
++	result = rtl8198c_cache(L2_ENABLE, NULL, NULL);
++	if (result != L2_ENABLE_OK) {
++		const char *stage = result == L2_ENABLE_CONFIG_FAILED ? "Config2" :
++			result == L2_ENABLE_PATTERN_FAILED ? "tag pattern" : "zero tags";
++
++		printf("L2: %s check failed; bypass confirmed, booting kernel\n", stage);
++		return;
++	}
++
++	for (int pass = 0; pass < 2; pass++) {
++		unsigned int flip = pass ? ~0U : 0;
++
++		for (word = 0; word < L2_TEST_SIZE / sizeof(*cached); word++)
++			cached[word] = (word * 0x9e3779b1U) ^ flip;
++		view = "cached";
++		for (word = 0; word < L2_TEST_SIZE / sizeof(*cached); word++) {
++			if (cached[word] != ((word * 0x9e3779b1U) ^ flip))
++				goto bad_memory;
++		}
++		rtl8198c_cache(L2_DRAIN, NULL, NULL);
++		view = "uncached";
++		for (word = 0; word < L2_TEST_SIZE / sizeof(*raw); word++) {
++			if (raw[word] != ((word * 0x9e3779b1U) ^ flip))
++				goto bad_memory;
++		}
++	}
++
++	after_cached = kernel_sum(kernel);
++	rtl8198c_cache(L2_DRAIN, NULL, NULL);
++	after_raw = kernel_sum(raw_kernel);
++	if (before != after_cached || before != after_raw) {
++		printf("L2: kernel checksum mismatch %08x %08x %08x; halted\n",
++		       before, after_cached, after_raw);
++		rtl8198c_halt();
++	}
++	printf("L2: Config2 %08x, 2 MiB and kernel checksum %08x verified\n",
++	       read_config2(), before);
++	return;
++
++bad_memory:
++	printf("L2: %s RAM check failed at offset %08x; halted\n",
++	       view, word * (unsigned int)sizeof(*cached));
++	rtl8198c_halt();
++}
++#endif
+ 
+ static bool is_uimage(unsigned char *m)
+ {
+@@ -94,7 +238,9 @@
+ 	printf("Relocate %d bytes from 0x%08x to 0x%08x\n", len, src, addr);
+ 
+ 	memcpy(addr, src, len);
++#ifndef RTL8198C_L2
+ 	flush_cache(addr, len);
++#endif
+ 
+ 	return addr;
+ }
+@@ -139,7 +285,11 @@
+ 		board_panic();
+ 
+ 	printf("Final kernel size is %d bytes\n", outlen);
++#ifdef RTL8198C_L2
++	kernel_len = outlen;
++#else
+ 	flush_cache(out, outlen);
++#endif
+ 
+ 	return out;
+ }
+@@ -213,6 +363,9 @@
+ 	void *flash_start = (void *)FLASH_ADDR; /* from makefile */
+ 	void *kernel_addr = (void *)KERNEL_ADDR; /* from makefile */
+ 	entry_func_t fn;
++#ifdef RTL8198C_L2
++	const unsigned long args[4] = { reg_a0, reg_a1, reg_a2, reg_a3 };
++#endif
+ 
+ 	/*
+ 	 * During first run relocate the whole package to the end of memory. Use
+@@ -223,7 +376,11 @@
+ 	if (_my_run_count == 1) {
+ 		welcome();
+ 		fn = relocate(_my_load_addr, _my_load_size, reg_a1, reg_a2);
++#ifdef RTL8198C_L2
++		l2_jump((void *)fn, args);
++#else
+ 		fn(reg_a0, reg_a1, reg_a2, reg_a3);
++#endif
+ 	}
+ 
+ 	/*
+@@ -241,6 +398,13 @@
+ 	 */
+ 	fn = decompress(_kernel_load_addr, _kernel_data_addr, _kernel_data_size);
+ 
++#ifdef RTL8198C_L2
++	l2_start_and_check((unsigned long)fn, args);
++#endif
+ 	printf("Booting kernel from 0x%08x ...\n\n", fn);
++#ifdef RTL8198C_L2
++	l2_jump((void *)fn, args);
++#else
+ 	fn(reg_a0, reg_a1, reg_a2, reg_a3);
++#endif
+ }
