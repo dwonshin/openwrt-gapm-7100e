@@ -14,14 +14,14 @@ Patches, tools and notes to run OpenWrt with Linux 6.18 on the Mercury GAPM-7100
 |---|---|
 | Start from flash | Yes, from the spare slot. The stock firmware stays in slot 1 |
 | Update with `sysupgrade` | Yes, settings are kept. One update stopped halfway, cause unknown: [read this first](docs/install.md#updates) |
-| Wired network | Yes, WAN and all LAN ports. Several LAN ports at once since `test-2026-12-26b` |
+| Wired network | Yes, WAN and all LAN ports. Several LAN ports at once since `test-2026-12-26b`. As a router about 510 to 580 Mbit/s through WAN. [Known problem](#good-to-know) with a 100 Mbit/s device |
 | 5 GHz (RTL8814AR) | Yes, as access point **or** client, channels 36 to 48. 802.11ac at **40 MHz, [not 80](#good-to-know)**. Through WAN about 230 to 260 Mbit/s with a MacBook beside the router, as a client in another room about 105 |
 | 2.4 GHz (RTL8192ER) | Yes, 20 MHz. About 30 Mbit/s down at 3 m, varies a lot |
 | Wireless bridge | Yes, with `relayd`, see [docs/bridge.md](docs/bridge.md) |
 | Second-level cache | Optional since `test-2026-12-28`, off at first: [docs/l2-cache.md](docs/l2-cache.md) |
 | LEDs | Yes, since `test-2026-12-26` |
 | Buttons | Yes, since `test-2026-12-27`. Reset restarts, WPS switches the access points off and on. The factory reset (5 seconds) is not tested |
-| Second CPU core | Off (`maxcpus=1`). Do not turn it on: data could be damaged silently. Not tried |
+| Second CPU core | Off. Experimental since `test-2026-12-30`, for one start at a time: [docs/l2-cache.md](docs/l2-cache.md#the-second-cpu-core-experimental) |
 | USB | Yes, since `test-2026-12-27`. FAT32 drives open by themselves under `/mnt/usb`. USB 2 speed was seen, faster devices were not tried |
 
 | Hardware | |
@@ -70,11 +70,13 @@ Results in `bin/targets/realtek/rtl8198c/`:
 | `…gapm-7100e-installer-initramfs-kernel.bin` | Starts from RAM, writes nothing by itself. For the first installation |
 | `…gapm-7100e-squashfs-sysupgrade.tar` | The system for slot 2, and later updates |
 
-The patches and `config.seed` give, apart from comments, the source tree and the configuration of the test release, which was built in an existing build folder. The author's router runs it since 2026-12-28. Ready-made files are under [Releases](https://github.com/dwonshin/openwrt-gapm-7100e/releases), changes in the [changelog](CHANGELOG.md). A full build from a fresh clone with this recipe succeeded on 2026-12-26, with the patches as they were shortly before the first test release. It has not been repeated since.
+The patches and `config.seed` give, apart from comments, the source tree and the configuration of the test release, which was built in an existing build folder. The author's router runs it since 2026-12-30. Ready-made files are under [Releases](https://github.com/dwonshin/openwrt-gapm-7100e/releases), changes in the [changelog](CHANGELOG.md). A full build from a fresh clone with this recipe succeeded on 2026-12-26, with the patches as they were shortly before the first test release. It has not been repeated since.
 
 ## Good to know
 
 - **5 GHz: use 40 MHz.** With 80 MHz the receiver can go deaf: the network is on, but no device can join. The cause is not found. Since `test-2026-12-28` the driver does not offer 80 MHz on this board. An update keeps your old settings, so set the width **before** it: LuCI, *Network, Wireless*, edit the 5 GHz network, *Width* 40 MHz. What a saved width of 80 MHz does with the new driver was not tested; 5 GHz may stay off. In the versions before `test-2026-12-27` 80 MHz is the default.
+- **A slow wired device can slow down the others.** While a 100 Mbit/s device downloads at full speed, gigabit devices on other LAN ports fall to about 10 to 50 Mbit/s. It ends with the download. The cause is found, all ports share one send queue; a fix is in work.
+- **5 GHz can start deaf, also with 40 MHz.** Seen once, right after a change from client to access point: the network is on, but no device can join. `wifi down radio1; wifi up radio1` helped.
 - **The radios start locked.** At every start the router computes the power values from its own factory data and unlocks the radios. If the data is missing or damaged, they stay locked.
 - **Choose your country** in the wireless settings, for both radios. Nothing is preset, and without it 5 GHz may not start.
 - Default address: `192.168.77.1`. No password at first, Wi-Fi off, like plain OpenWrt.
@@ -95,6 +97,8 @@ The patches and `config.seed` give, apart from comments, the source tree and the
 | `patches/0010` | Wired driver: rewritten memory handling, receive buffers that no longer hold too much memory |
 | `patches/0011` | Optional second-level cache: kernel, `kexec` and the script `l2-cache` |
 | `patches/0012` | 5 GHz: 802.11ac with 40 MHz, also as a client of an 80 MHz network |
+| `patches/0013` | Experimental: second CPU core for one start, with the locks that the drivers need for it |
+| `patches/0014` | Both radios: about 16 MB less memory for receive buffers that were never used, smaller send queue for 5 GHz |
 | `upstream/` | Three fixes for `rtl8192ee`, sent to the Linux developers on 2026-12-25. **Sent, not accepted.** One bug has been in Linux since 2015: the last received frame waited until another one arrived |
 
 ## Tests

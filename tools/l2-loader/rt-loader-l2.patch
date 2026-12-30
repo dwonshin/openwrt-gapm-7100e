@@ -1,6 +1,6 @@
 diff -ruN a/Makefile b/Makefile
---- a/Makefile	2026-12-28 19:32:09.605829913 -0500
-+++ b/Makefile	2026-12-27 20:46:32.000000000 -0500
+--- a/Makefile
++++ b/Makefile
 @@ -86,6 +86,13 @@
  
  SOURCES		= src/startup.S src/main.c src/board.c src/memory.c src/unlzma.c
@@ -16,8 +16,8 @@ diff -ruN a/Makefile b/Makefile
  
  IMAGE_OBJ	:= $(BUILD_DIR)/image.o
 diff -ruN a/include/l2-rtl8198c.h b/include/l2-rtl8198c.h
---- a/include/l2-rtl8198c.h	1969-12-31 19:00:00.000000000 -0500
-+++ b/include/l2-rtl8198c.h	2026-12-27 20:46:32.000000000 -0500
+--- a/include/l2-rtl8198c.h
++++ b/include/l2-rtl8198c.h
 @@ -0,0 +1,24 @@
 +#ifndef RTL8198C_L2_H
 +#define RTL8198C_L2_H
@@ -44,8 +44,8 @@ diff -ruN a/include/l2-rtl8198c.h b/include/l2-rtl8198c.h
 +#endif
 +#endif
 diff -ruN a/src/board.c b/src/board.c
---- a/src/board.c	2026-12-28 19:32:09.605520326 -0500
-+++ b/src/board.c	2026-12-27 20:46:32.000000000 -0500
+--- a/src/board.c
++++ b/src/board.c
 @@ -32,7 +32,16 @@
  
  void board_putchar(int ch, void *ctx)
@@ -64,8 +64,8 @@ diff -ruN a/src/board.c b/src/board.c
  
  	if (ch == '\n')
 diff -ruN a/src/l2-rtl8198c.S b/src/l2-rtl8198c.S
---- a/src/l2-rtl8198c.S	1969-12-31 19:00:00.000000000 -0500
-+++ b/src/l2-rtl8198c.S	2026-12-27 20:54:08.000000000 -0500
+--- a/src/l2-rtl8198c.S
++++ b/src/l2-rtl8198c.S
 @@ -0,0 +1,258 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#include "l2-rtl8198c.h"
@@ -326,8 +326,8 @@ diff -ruN a/src/l2-rtl8198c.S b/src/l2-rtl8198c.S
 +	.set pop
 +#endif
 diff -ruN a/src/main.c b/src/main.c
---- a/src/main.c	2026-12-28 19:32:09.605610244 -0500
-+++ b/src/main.c	2026-12-27 20:57:32.000000000 -0500
+--- a/src/main.c
++++ b/src/main.c
 @@ -13,6 +13,9 @@
  #include <stdbool.h>
  #include "board.h"
@@ -508,17 +508,22 @@ diff -ruN a/src/main.c b/src/main.c
  
  	return out;
  }
-@@ -213,6 +363,9 @@
+@@ -213,6 +363,14 @@
  	void *flash_start = (void *)FLASH_ADDR; /* from makefile */
  	void *kernel_addr = (void *)KERNEL_ADDR; /* from makefile */
  	entry_func_t fn;
 +#ifdef RTL8198C_L2
++#ifdef RTL8198C_TWO_CORES
++	/* the kernel starts its second core only for this value */
++	const unsigned long args[4] = { reg_a0, reg_a1, reg_a2, 0x8198c002 };
++#else
 +	const unsigned long args[4] = { reg_a0, reg_a1, reg_a2, reg_a3 };
++#endif
 +#endif
  
  	/*
  	 * During first run relocate the whole package to the end of memory. Use
-@@ -223,7 +376,11 @@
+@@ -223,7 +381,11 @@
  	if (_my_run_count == 1) {
  		welcome();
  		fn = relocate(_my_load_addr, _my_load_size, reg_a1, reg_a2);
@@ -530,7 +535,7 @@ diff -ruN a/src/main.c b/src/main.c
  	}
  
  	/*
-@@ -241,6 +398,13 @@
+@@ -241,6 +403,13 @@
  	 */
  	fn = decompress(_kernel_load_addr, _kernel_data_addr, _kernel_data_size);
  

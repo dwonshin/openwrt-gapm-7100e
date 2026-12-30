@@ -2,6 +2,20 @@
 
 Newest first. All versions are test versions. [한국어](#한국어)
 
+## test-2026-12-30
+
+- **About 16 MB more free memory.** Both Wi-Fi drivers held 8 MB each for a receive buffer that the chip never uses. Measured on the author's router, one core, as a router: memory held by drivers 45.8 MB before, 29.8 MB after (`patches/0014`).
+- Smaller send queue for 5 GHz, 5 MB instead of 16 at most, and `vm.watermark_boost_factor=0`: the kernel no longer sets tens of MB aside after busy moments.
+- **Second CPU core, experimental and off:** `l2-cache two-cores` starts the router with both cores once. Only for tests, [read this first](docs/l2-cache.md#the-second-cpu-core-experimental) (`patches/0013`).
+
+Tested by the author on 2026-12-30: the update from the version before with settings kept, a check of memory and network for three minutes without a damaged byte, 5 GHz as an access point. The version before, the same apart from the memory changes, ran as a wireless bridge and as a router with up to five devices. **Not tested:** longer use of this version, wired and 5 GHz speed, the client mode, two cores with this very version, a direct update from `test-2026-12-28`. This version is some hours old. 2.4 GHz with one MacBook: about 36 Mbit/s down and 11 to 15 up at 3 m, like earlier versions, but only 1 to 11 down one floor away.
+
+Known problems, new ones:
+
+- While a 100 Mbit/s wired device downloads at full speed, other wired devices become slow. The cause is known, a fix is in work.
+- 5 GHz started deaf once with 40 MHz, right after a change from client to access point. `wifi down radio1; wifi up radio1` helped.
+- After an update the second-level cache is off until you give `l2-cache on` again.
+
 ## test-2026-12-28
 
 - **5 GHz stays with 802.11ac at 40 MHz, also as a client of an 80 MHz network.** The router tells the access point that it receives 40 MHz only. Before, a client had to use 80 MHz, where the receiver of this board goes deaf at random, or fall back to 802.11n. With 40 MHz: no drop in 7 of 7 starts, and ten minutes at 105 Mbit/s without a break.
@@ -77,6 +91,20 @@ First public version.
 ---
 
 ## 한국어
+
+### test-2026-12-30
+
+- **여유 메모리가 약 16MB 늘었습니다.** Wi-Fi 드라이버 두 개가 칩이 쓰지도 않는 수신 버퍼를 8MB씩 잡고 있었습니다. 제 공유기에서 재 보니(코어 1개, 공유기 모드) 드라이버가 잡은 메모리가 45.8MB에서 29.8MB로 줄었습니다(`patches/0014`).
+- 5GHz 보내기 대기열을 최대 16MB에서 5MB로 줄였습니다. 또 `vm.watermark_boost_factor=0`으로, 바쁜 뒤에 커널이 메모리를 수십 MB씩 따로 떼어 두지 않게 했습니다.
+- **두 번째 CPU 코어, 시험용이고 처음에는 꺼져 있습니다.** `l2-cache two-cores`를 입력하고 다시 시작하면 그 한 번만 두 코어로 켜집니다. [설명(영어)](docs/l2-cache.md#the-second-cpu-core-experimental)을 먼저 읽어 주세요(`patches/0013`).
+
+2026년 12월 30일에 제가 확인한 것: 직전 버전에서 설정을 남긴 채 업데이트, 3분 동안 메모리와 네트워크 점검(깨진 데이터 없음), 5GHz AP. 메모리 부분만 다른 직전 버전은 무선 브리지로, 또 기기 다섯 대를 붙인 공유기로 써 봤습니다. **시험하지 않은 것:** 이 버전을 오래 쓰기, 유선과 5GHz 속도, 클라이언트 모드, 이 버전에서 두 코어, `test-2026-12-28`에서 바로 올리는 업데이트. 이 버전은 나온 지 몇 시간밖에 안 됐습니다. 2.4GHz는 맥북 한 대로 3m 거리에서 받기 약 36Mbps, 보내기 11~15Mbps로 이전 버전과 비슷합니다. 한 층 아래에서는 받기 1~11Mbps로 느립니다.
+
+새로 알려진 문제:
+
+- 100Mbps 유선 기기가 최고 속도로 받는 동안 다른 유선 기기가 느려집니다. 원인은 찾았고 고치는 중입니다.
+- 5GHz가 40MHz에서도 먹통인 채로 켜진 적이 한 번 있습니다. 클라이언트에서 AP로 바꾼 직후였습니다. `wifi down radio1; wifi up radio1`로 풀렸습니다.
+- 업데이트하면 L2 캐시가 꺼집니다. `l2-cache on`을 다시 입력하세요.
 
 ### test-2026-12-28
 

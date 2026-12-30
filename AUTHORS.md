@@ -9,6 +9,8 @@ AI tools used:
 
 Since `test-2026-12-28`: Codex wrote the memory handling of the wired driver, the loader for the second-level cache and most of the 40 MHz client support; Claude wrote the `l2-cache` script and the restart code. Each reviewed the work of the other.
 
+Since `test-2026-12-30`: Claude wrote the support for the second core and the smaller Wi-Fi buffers, except for the locks and kernel parts marked otherwise in the patches; Codex reviewed both, Pickle (another AI) reviewed the code for the second core. The limit for the send queue comes from OpenWrt pull request 25733, which was still open.
+
 After those reviews the tools were changed so that they fit any GAPM-7100E, not one router. These changes passed the simulations but were not reviewed again and not run on hardware.
 
 The base is OpenWrt with the RTL8198C port by undisputed-seraphim (Tan Li Boon). Parts that come from OpenWrt, the Linux kernel or Realtek's drivers keep their own authors and licences.

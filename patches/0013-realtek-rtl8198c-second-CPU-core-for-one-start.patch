@@ -1,0 +1,1233 @@
+diff --git a/package/kernel/mac80211/patches/rtl/132-rtlwifi-8192ee-two-cpus.patch b/package/kernel/mac80211/patches/rtl/132-rtlwifi-8192ee-two-cpus.patch
+new file mode 100644
+index 0000000..5b36111
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/132-rtlwifi-8192ee-two-cpus.patch
+@@ -0,0 +1,336 @@
++Subject: [PATCH] wifi: rtlwifi: 8192ee: interrupt and beacon locking for two CPUs
++
++Written and tested with one CPU, the driver relied on interrupts being off.
++With a second CPU that is not enough:
++
++- The interrupt handler tested irq_enabled before it took irq_th_lock. A stop
++  on the other CPU could run in between, and the handler then switched the
++  interrupts on again while the chip was powered down. Test it under the lock,
++  and take the lock wherever masks and flag change. This replaces the
++  local_irq_save() of patch 125.
++- The beacon tasklet used the beacon ring without the lock that the transmit
++  path takes for it. The beacon itself is fetched before, because mac80211
++  takes locks of its own there.
++- The tasklet could still run when the interface went away or the rings were
++  freed.
++- REG_BCN_CTRL and its copy in memory could be changed from two places at once.
++
++Faults found by reading, none was seen.
++
++Assisted-by: Codex (OpenAI, gpt-6.2-sol), Claude (Anthropic, Opus 5.6)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/core.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/core.c
++@@ -322,6 +322,9 @@
++ 			rtlpriv->cfg->ops->update_interrupt_mask(hw, 0,
++ 					rtlpriv->cfg->maps[RTL_IBSS_INT_MASKS]);
++ 		}
+++		/* it uses mac->vif */
+++		if (rtlpriv->rtlhal.interface == INTF_PCI)
+++			tasklet_kill(&rtlpriv->works.irq_prepare_bcn_tasklet);
++ 	}
++ 
++ 	/*
++--- a/drivers/net/wireless/realtek/rtlwifi/pci.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/pci.c
++@@ -855,10 +855,11 @@
++ 
++ 	irqreturn_t ret = IRQ_HANDLED;
++ 
++-	if (rtlpci->irq_enabled == 0)
++-		return ret;
++-
++ 	spin_lock_irqsave(&rtlpriv->locks.irq_th_lock, flags);
+++	/* under the lock, or a stop on the other CPU could be overtaken */
+++	if (!rtlpci->irq_enabled)
+++		goto unlock;
+++
++ 	rtlpriv->cfg->ops->disable_interrupt(hw);
++ 
++ 	/*read ISR: 4/8bytes */
++@@ -1002,6 +1003,7 @@
++ 
++ done:
++ 	rtlpriv->cfg->ops->enable_interrupt(hw);
+++unlock:
++ 	spin_unlock_irqrestore(&rtlpriv->locks.irq_th_lock, flags);
++ 	return ret;
++ }
++@@ -1028,13 +1030,26 @@
++ 	struct rtl_tcb_desc tcb_desc;
++ 	/*This is for new trx flow*/
++ 	struct rtl_tx_buffer_desc *pbuffer_desc = NULL;
+++	struct sk_buff *new_skb;
+++	unsigned long flags;
++ 	u8 temp_one = 1;
++ 	u8 *entry;
++ 
++ 	if (READ_ONCE(rtlpriv->tx_locked))
++ 		return;
++ 
+++	/* mac80211 takes its own locks here, so fetch it before ours */
+++	/*NB: the beacon data buffer must be 32-bit aligned. */
+++	new_skb = ieee80211_beacon_get(hw, mac->vif, 0);
+++
++ 	memset(&tcb_desc, 0, sizeof(struct rtl_tcb_desc));
+++	spin_lock_irqsave(&rtlpriv->locks.irq_th_lock, flags);
+++	if (!rtlpci->irq_enabled) {
+++		/* stopped in the meantime, leave the ring alone */
+++		spin_unlock_irqrestore(&rtlpriv->locks.irq_th_lock, flags);
+++		dev_kfree_skb_any(new_skb);
+++		return;
+++	}
++ 	ring = &rtlpci->tx_ring[BEACON_QUEUE];
++ 	pskb = __skb_dequeue(&ring->queue);
++ 	if (rtlpriv->use_new_trx_flow)
++@@ -1046,13 +1061,12 @@
++ 				 rtlpriv->cfg->ops->get_desc(hw, (u8 *)entry,
++ 						true, HW_DESC_TXBUFF_ADDR),
++ 				 pskb->len, DMA_TO_DEVICE);
++-		kfree_skb(pskb);
++-	}
++-
++-	/*NB: the beacon data buffer must be 32-bit aligned. */
++-	pskb = ieee80211_beacon_get(hw, mac->vif, 0);
+++		dev_kfree_skb_any(pskb);
+++	}
+++
+++	pskb = new_skb;
++ 	if (!pskb)
++-		return;
+++		goto unlock;
++ 	hdr = rtl_get_hdr(pskb);
++ 	info = IEEE80211_SKB_CB(pskb);
++ 	pdesc = &ring->desc[0];
++@@ -1073,6 +1087,8 @@
++ 		rtlpriv->cfg->ops->set_desc(hw, (u8 *)pdesc, true, HW_DESC_OWN,
++ 					    &temp_one);
++ 	}
+++unlock:
+++	spin_unlock_irqrestore(&rtlpriv->locks.irq_th_lock, flags);
++ }
++ 
++ static void _rtl_pci_init_trx_var(struct ieee80211_hw *hw)
++@@ -1693,12 +1709,13 @@
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	struct rtl_pci *rtlpci = rtl_pcidev(rtl_pcipriv(hw));
++ 
++-	_rtl_pci_deinit_trx_ring(hw);
++-
+++	/* nobody may use the rings any more when they are freed */
++ 	synchronize_irq(rtlpci->pdev->irq);
++ 	tasklet_kill(&rtlpriv->works.irq_tasklet);
++ 	tasklet_kill(&rtlpriv->works.irq_prepare_bcn_tasklet);
++ 	cancel_work_sync(&rtlpriv->works.lps_change_work);
+++
+++	_rtl_pci_deinit_trx_ring(hw);
++ }
++ 
++ static int rtl_pci_init(struct ieee80211_hw *hw, struct pci_dev *pdev)
++@@ -1724,6 +1741,7 @@
++ 	struct rtl_ps_ctl *ppsc = rtl_psc(rtl_priv(hw));
++ 	struct rtl_mac *rtlmac = rtl_mac(rtl_priv(hw));
++ 	struct rtl_btc_ops *btc_ops = rtlpriv->btcoexist.btc_ops;
+++	unsigned long flags;
++ 
++ 	int err;
++ 
++@@ -1750,7 +1768,9 @@
++ 	rtlpriv->cfg->ops->set_hw_reg(hw, HW_VAR_RETRY_LIMIT,
++ 			&rtlmac->retry_long);
++ 
+++	spin_lock_irqsave(&rtlpriv->locks.irq_th_lock, flags);
++ 	rtlpriv->cfg->ops->enable_interrupt(hw);
+++	spin_unlock_irqrestore(&rtlpriv->locks.irq_th_lock, flags);
++ 	rtl_dbg(rtlpriv, COMP_INIT, DBG_LOUD, "enable_interrupt OK\n");
++ 
++ 	rtl_init_rx_config(hw);
++@@ -1787,7 +1807,10 @@
++ 	set_hal_stop(rtlhal);
++ 
++ 	rtlpci->driver_is_goingto_unload = true;
+++	spin_lock_irqsave(&rtlpriv->locks.irq_th_lock, flags);
++ 	rtlpriv->cfg->ops->disable_interrupt(hw);
+++	spin_unlock_irqrestore(&rtlpriv->locks.irq_th_lock, flags);
+++	tasklet_kill(&rtlpriv->works.irq_prepare_bcn_tasklet);
++ 	cancel_work_sync(&rtlpriv->works.lps_change_work);
++ 
++ 	spin_lock_irqsave(&rtlpriv->locks.rf_ps_lock, flags);
++@@ -2289,6 +2312,7 @@
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	struct rtl_pci *rtlpci = rtl_pcidev(pcipriv);
++ 	struct rtl_mac *rtlmac = rtl_mac(rtlpriv);
+++	unsigned long flags;
++ 
++ 	/* just in case driver is removed before firmware callback */
++ 	wait_for_completion(&rtlpriv->firmware_loading_complete);
++@@ -2305,7 +2329,9 @@
++ 		rtl_deinit_deferred_work(hw, false);
++ 		rtlpriv->intf_ops->adapter_stop(hw);
++ 	}
+++	spin_lock_irqsave(&rtlpriv->locks.irq_th_lock, flags);
++ 	rtlpriv->cfg->ops->disable_interrupt(hw);
+++	spin_unlock_irqrestore(&rtlpriv->locks.irq_th_lock, flags);
++ 
++ 	/*deinit rfkill */
++ 	rtl_deinit_rfkill(hw);
++--- a/drivers/net/wireless/realtek/rtlwifi/ps.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/ps.c
++@@ -13,6 +13,7 @@
++ 	struct rtl_ps_ctl *ppsc = rtl_psc(rtl_priv(hw));
++ 	struct rtl_hal *rtlhal = rtl_hal(rtl_priv(hw));
++ 	struct rtl_mac *rtlmac = rtl_mac(rtl_priv(hw));
+++	unsigned long flags;
++ 
++ 	/*<1> reset trx ring */
++ 	if (rtlhal->interface == INTF_PCI)
++@@ -35,7 +36,9 @@
++ 			cfg80211_get_chandef_type(&hw->conf.chandef));
++ 
++ 	/*<3> Enable Interrupt */
+++	spin_lock_irqsave(&rtlpriv->locks.irq_th_lock, flags);
++ 	rtlpriv->cfg->ops->enable_interrupt(hw);
+++	spin_unlock_irqrestore(&rtlpriv->locks.irq_th_lock, flags);
++ 
++ 	/*<enable timer> */
++ 	rtl_watch_dog_timer_callback(&rtlpriv->works.watchdog_timer);
++@@ -47,12 +50,15 @@
++ bool rtl_ps_disable_nic(struct ieee80211_hw *hw)
++ {
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
+++	unsigned long flags;
++ 
++ 	/*<1> Stop all timer */
++ 	rtl_deinit_deferred_work(hw, true);
++ 
++ 	/*<2> Disable Interrupt */
+++	spin_lock_irqsave(&rtlpriv->locks.irq_th_lock, flags);
++ 	rtlpriv->cfg->ops->disable_interrupt(hw);
+++	spin_unlock_irqrestore(&rtlpriv->locks.irq_th_lock, flags);
++ 	tasklet_kill(&rtlpriv->works.irq_tasklet);
++ 
++ 	/*<3> Disable Adapter */
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/board.c
++@@ -121,8 +121,7 @@
++ 	int i;
++ 
++ 	for (i = 0; i < ARRAY_SIZE(regs); i++)
++-		rtl_write_dword(rtlpriv, regs[i],
++-				rtl_read_dword(rtlpriv, regs[i]));
+++		board_write(rtlpriv, regs[i], 0, 0);
++ 	for (i = 0; i < ARRAY_SIZE(power_regs); i++)
++ 		rtl_write_dword(rtlpriv, power_regs[i], 0);
++ }
++--- a/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/rtl8192ee/hw.c
++@@ -21,16 +21,22 @@
++ 
++ #define LLT_CONFIG	5
++ 
+++/* REG_BCN_CTRL and its copy; the innermost lock but for the register access */
+++static DEFINE_SPINLOCK(bcn_ctrl_lock);
+++
++ static void _rtl92ee_set_bcn_ctrl_reg(struct ieee80211_hw *hw,
++ 				      u8 set_bits, u8 clear_bits)
++ {
++ 	struct rtl_pci *rtlpci = rtl_pcidev(rtl_pcipriv(hw));
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++-
+++	unsigned long flags;
+++
+++	spin_lock_irqsave(&bcn_ctrl_lock, flags);
++ 	rtlpci->reg_bcn_ctrl_val |= set_bits;
++ 	rtlpci->reg_bcn_ctrl_val &= ~clear_bits;
++ 
++ 	rtl_write_byte(rtlpriv, REG_BCN_CTRL, (u8)rtlpci->reg_bcn_ctrl_val);
+++	spin_unlock_irqrestore(&bcn_ctrl_lock, flags);
++ }
++ 
++ static void _rtl92ee_stop_tx_beacon(struct ieee80211_hw *hw)
++@@ -1609,31 +1615,29 @@
++ 	}
++ }
++ 
+++/* Both are called with irq_th_lock held. The interrupt handler holds it too,
+++ * so it never sees a half-made change.
+++ */
++ void rtl92ee_enable_interrupt(struct ieee80211_hw *hw)
++ {
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	struct rtl_pci *rtlpci = rtl_pcidev(rtl_pcipriv(hw));
++-	unsigned long flags;
++-
++-	local_irq_save(flags);
+++
+++	lockdep_assert_held(&rtlpriv->locks.irq_th_lock);
++ 	rtlpci->irq_enabled = true;
++ 	rtl_write_dword(rtlpriv, REG_HIMR, rtlpci->irq_mask[0] & 0xFFFFFFFF);
++ 	rtl_write_dword(rtlpriv, REG_HIMRE, rtlpci->irq_mask[1] & 0xFFFFFFFF);
++-	local_irq_restore(flags);
++ }
++ 
++ void rtl92ee_disable_interrupt(struct ieee80211_hw *hw)
++ {
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	struct rtl_pci *rtlpci = rtl_pcidev(rtl_pcipriv(hw));
++-	unsigned long flags;
++-
++-	local_irq_save(flags);
+++
+++	lockdep_assert_held(&rtlpriv->locks.irq_th_lock);
++ 	rtl_write_dword(rtlpriv, REG_HIMR, IMR_DISABLED);
++ 	rtl_write_dword(rtlpriv, REG_HIMRE, IMR_DISABLED);
++ 	rtlpci->irq_enabled = false;
++-	local_irq_restore(flags);
++-	/*synchronize_irq(rtlpci->pdev->irq);*/
++ }
++ 
++ static void _rtl92ee_poweroff_adapter(struct ieee80211_hw *hw)
++@@ -1721,20 +1725,22 @@
++ {
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	struct rtl_mac *mac = rtl_mac(rtl_priv(hw));
++-	struct rtl_pci *rtlpci = rtl_pcidev(rtl_pcipriv(hw));
++ 	u16 bcn_interval, atim_window;
+++	unsigned long flags;
++ 
++ 	bcn_interval = mac->beacon_interval;
++ 	atim_window = 2;	/*FIX MERGE */
+++	/* on again with rtl92ee_update_interrupt_mask() */
+++	spin_lock_irqsave(&rtlpriv->locks.irq_th_lock, flags);
++ 	rtl92ee_disable_interrupt(hw);
+++	spin_unlock_irqrestore(&rtlpriv->locks.irq_th_lock, flags);
++ 	rtl_write_word(rtlpriv, REG_ATIMWND, atim_window);
++ 	rtl_write_word(rtlpriv, REG_BCN_INTERVAL, bcn_interval);
++ 	rtl_write_word(rtlpriv, REG_BCNTCFG, 0x660f);
++ 	rtl_write_byte(rtlpriv, REG_RXTSF_OFFSET_CCK, 0x18);
++ 	rtl_write_byte(rtlpriv, REG_RXTSF_OFFSET_OFDM, 0x18);
++ 	rtl_write_byte(rtlpriv, 0x606, 0x30);
++-	rtlpci->reg_bcn_ctrl_val |= BIT(3);
++-	rtl_write_byte(rtlpriv, REG_BCN_CTRL, (u8)rtlpci->reg_bcn_ctrl_val);
+++	_rtl92ee_set_bcn_ctrl_reg(hw, BIT(3), 0);
++ }
++ 
++ void rtl92ee_set_beacon_interval(struct ieee80211_hw *hw)
++@@ -1753,16 +1759,19 @@
++ {
++ 	struct rtl_priv *rtlpriv = rtl_priv(hw);
++ 	struct rtl_pci *rtlpci = rtl_pcidev(rtl_pcipriv(hw));
+++	unsigned long flags;
++ 
++ 	rtl_dbg(rtlpriv, COMP_INTR, DBG_LOUD,
++ 		"add_msr:%x, rm_msr:%x\n", add_msr, rm_msr);
++ 
+++	spin_lock_irqsave(&rtlpriv->locks.irq_th_lock, flags);
++ 	if (add_msr)
++ 		rtlpci->irq_mask[0] |= add_msr;
++ 	if (rm_msr)
++ 		rtlpci->irq_mask[0] &= (~rm_msr);
++ 	rtl92ee_disable_interrupt(hw);
++ 	rtl92ee_enable_interrupt(hw);
+++	spin_unlock_irqrestore(&rtlpriv->locks.irq_th_lock, flags);
++ }
++ 
++ static __always_inline u8 _rtl92ee_get_chnl_group(u8 chnl)
+diff --git a/package/kernel/mac80211/patches/rtl/142-rtw88-stop-two-cpus.patch b/package/kernel/mac80211/patches/rtl/142-rtw88-stop-two-cpus.patch
+new file mode 100644
+index 0000000..a32ac0a
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/142-rtw88-stop-two-cpus.patch
+@@ -0,0 +1,39 @@
++Subject: [PATCH] wifi: rtw88: wait for the other CPU when the device stops
++
++rtw_core_stop() cleared RTW_FLAG_RUNNING and went on to reset the rings, while
++a frame could be on its way through rtw_ops_tx() on the other CPU, or in
++tx_work, which nobody cancelled. Wait for both. The poll function looks at the
++ring once more after napi_complete_done(), so wait for that as well before the
++memory goes.
++
++Faults found by Codex (OpenAI, gpt-6.2-sol) by reading, none was seen. This
++smaller version written by Claude (Anthropic, Opus 5.6).
++
++---
++--- a/drivers/net/wireless/realtek/rtw88/main.c
+++++ b/drivers/net/wireless/realtek/rtw88/main.c
++@@ -1588,6 +1588,13 @@
++ 
++ 	mutex_unlock(&rtwdev->mutex);
++ 
+++	/*
+++	 * mac80211 may be sending on the other CPU. After this nobody uses the
+++	 * rings or queues tx_work any more, both check RTW_FLAG_RUNNING. Let a
+++	 * queued tx_work run, or its frames would wait for the next one.
+++	 */
+++	synchronize_net();
+++	flush_work(&rtwdev->tx_work);
++ 	cancel_work_sync(&rtwdev->c2h_work);
++ 	cancel_work_sync(&rtwdev->update_beacon_work);
++ 	cancel_delayed_work_sync(&rtwdev->watch_dog_work);
++--- a/drivers/net/wireless/realtek/rtw88/pci.c
+++++ b/drivers/net/wireless/realtek/rtw88/pci.c
++@@ -653,6 +653,8 @@
++ 
++ 	napi_synchronize(&rtwpci->napi);
++ 	napi_disable(&rtwpci->napi);
+++	/* the poll still looks at the ring after napi_complete_done() */
+++	synchronize_net();
++ }
++ 
++ static int rtw_pci_start(struct rtw_dev *rtwdev)
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
+index 8eafb30..46db335 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
+@@ -235,6 +235,7 @@ struct rtl8198c_eth {
+ 	bool dma_published;		/* hardware has seen the ring bases */
+ 	bool dma_running;		/* IRQ and NAPI may service the rings */
+ 	u8 bridge_ports;		/* member ports; STP runs while > 0 */
++	spinlock_t irq_lock;		/* CPUIIMR, dma_running, link_change and carrier */
+ 	spinlock_t tx_lock;		/* serialises tx_head and the shared TX ring */
+ 	struct rtl8198c_vlan vlans[MAX_VLANS];
+ 	struct acl_rule acl_rules[ACL_MAX_RULES];
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c
+index abd93cf..6616625 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c
+@@ -409,6 +409,7 @@ static int eth_probe(struct platform_device *pdev)
+ 	eth->irq = irq;
+ 	eth->mac_filter_enabled = false;
+ 	eth->green_enabled = true;	/* rtl8198c_switch_gphy_init() applies green */
++	spin_lock_init(&eth->irq_lock);
+ 	spin_lock_init(&eth->tx_lock);
+ 
+ 	/* Only the wired ports get a netdev.  Without an ethernet-ports
+@@ -626,11 +627,15 @@ err_release:
+ /* Shutdown/removal must stop servicing DMA without resetting its rings. */
+ static void eth_stop_dma(struct rtl8198c_eth *eth)
+ {
++	unsigned long flags;
++
+ 	if (!READ_ONCE(eth->dma_running))
+ 		return;
+ 
++	spin_lock_irqsave(&eth->irq_lock, flags);
+ 	WRITE_ONCE(eth->dma_running, false);
+ 	eth_mask_switch_irq();
++	spin_unlock_irqrestore(&eth->irq_lock, flags);
+ 	synchronize_irq(eth->irq);
+ 	napi_disable(&eth->napi);
+ 	/* Poll can still be in its epilogue after napi_complete_done(). */
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c
+index e6f7121..b739262 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c
+@@ -828,13 +828,16 @@ bad_slot:
+ int rtl8198c_eth_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct rtl8198c_eth *eth = container_of(napi, struct rtl8198c_eth, napi);
++	unsigned long flags;
+ 	int rx_done = 0, r;
+ 
+ 	rtl8198c_tx_clean(eth);
+ 
+-	if (eth->link_change) {
++	if (READ_ONCE(eth->link_change)) {
++		spin_lock_irqsave(&eth->irq_lock, flags);
+ 		eth->link_change = false;
+ 		rtl8198c_link_update(eth);
++		spin_unlock_irqrestore(&eth->irq_lock, flags);
+ 	}
+ 
+ 	while (rx_done < budget) {
+@@ -856,14 +859,17 @@ int rtl8198c_eth_poll(struct napi_struct *napi, int budget)
+ 			break;
+ 	}
+ 
+-	if (rx_done < budget) {
+-		napi_complete_done(napi, rx_done);
++	/* When it was scheduled again in the meantime, the next poll re-arms. */
++	if (rx_done < budget && napi_complete_done(napi, rx_done)) {
+ 		/* rtl8198c_eth_irq() masks these before scheduling NAPI, so
+ 		 * re-arm all of them.  The TX bits matter as much as the RX
+ 		 * ones: without them tx_clean() only runs when RX traffic
+ 		 * happens to poll the queue, so a quiet RX path stalls TX. */
+-		/* Last close has already gated the IRQ before joining this poll. */
+-		if (READ_ONCE(eth->dma_running)) {
++		/* Last close has already gated the IRQ before joining this poll.
++		 * A poll that the other CPU has started owns the mask now. */
++		spin_lock_irqsave(&eth->irq_lock, flags);
++		if (eth->dma_running &&
++		    !test_bit(NAPI_STATE_SCHED, &napi->state)) {
+ 			u32 bad_irq = (eth->rx_bad_ring << 3) & RX_DONE_IE_ALL;
+ 			u32 mask = cpu_r32(CPUIIMR) | RX_DONE_IE_ALL |
+ 				   TX_DONE_IP0 | TX_ALL_DONE_IP1 | LINK_CHANGE_IE;
+@@ -871,6 +877,7 @@ int rtl8198c_eth_poll(struct napi_struct *napi, int budget)
+ 			/* Keep a faulted RX queue from retriggering the poll. */
+ 			cpu_w32(CPUIIMR, mask & ~bad_irq);
+ 		}
++		spin_unlock_irqrestore(&eth->irq_lock, flags);
+ 	}
+ 	return rx_done;
+ }
+@@ -884,8 +891,9 @@ irqreturn_t rtl8198c_eth_irq(int irq, void *dev_id)
+ 	struct rtl8198c_eth *eth = dev_id;
+ 	u32 status;
+ 
++	guard(spinlock)(&eth->irq_lock);
+ 	/* The IRQ can be installed before the software ring is running. */
+-	if (!READ_ONCE(eth->dma_running))
++	if (!eth->dma_running)
+ 		return IRQ_NONE;
+ 	status = cpu_r32(CPUIISR);
+ 	if (!status)
+@@ -909,7 +917,7 @@ irqreturn_t rtl8198c_eth_irq(int irq, void *dev_id)
+ 			  MBUF_DESC_RUNOUT_IE0 |
+ 			  PKTHDR_DESC_RUNOUT_IE_ALL | LINK_CHANGE_IE));
+ 		if (status & LINK_CHANGE_IP)
+-			eth->link_change = true;
++			WRITE_ONCE(eth->link_change, true);
+ 		napi_schedule(&eth->napi);
+ 	}
+ 	return IRQ_HANDLED;
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c
+index 1b8b3dc..94fc649 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_netdev.c
+@@ -17,6 +17,7 @@ static int eth_open(struct net_device *dev)
+ {
+ 	struct rtl8198c_port *p = netdev_priv(dev);
+ 	struct rtl8198c_eth *eth = p->sw;
++	unsigned long flags;
+ 	int ret;
+ 
+ 	/* Registration and last close must not race a first publication. */
+@@ -45,7 +46,9 @@ static int eth_open(struct net_device *dev)
+ 		napi_schedule(&eth->napi);
+ 	/* A cable may already be in: the interrupt only reports changes, so
+ 	 * take the port's link state now. */
++	spin_lock_irqsave(&eth->irq_lock, flags);
+ 	rtl8198c_link_update(eth);
++	spin_unlock_irqrestore(&eth->irq_lock, flags);
+ 	netif_start_queue(dev);
+ 	return 0;
+ }
+@@ -54,10 +57,13 @@ static int eth_stop(struct net_device *dev)
+ {
+ 	struct rtl8198c_port *p = netdev_priv(dev);
+ 	struct rtl8198c_eth *eth = p->sw;
++	unsigned long flags;
+ 
+ 	/* The netdev core has stopped new submissions before ndo_stop. */
+ 	netif_stop_queue(dev);
++	spin_lock_irqsave(&eth->irq_lock, flags);
+ 	netif_carrier_off(dev);
++	spin_unlock_irqrestore(&eth->irq_lock, flags);
+ 	/* Keep NAPI servicing the rings, even when no port accepts RX.
+ 	 * A restart must not depend on a DMA drain or cursor reset. */
+ 	WRITE_ONCE(eth->open_count, eth->open_count - 1);
+diff --git a/target/linux/realtek/patches-6.18/908-mips-rtl8198c-two-cores-restart-kexec.patch b/target/linux/realtek/patches-6.18/908-mips-rtl8198c-two-cores-restart-kexec.patch
+new file mode 100644
+index 0000000..fd8a026
+--- /dev/null
++++ b/target/linux/realtek/patches-6.18/908-mips-rtl8198c-two-cores-restart-kexec.patch
+@@ -0,0 +1,392 @@
++From: Claude (Anthropic) <noreply@anthropic.com>
++Date: Mon, 28 Dec 2026 20:10:00 -0500
++Subject: MIPS: RTL8198C: second core, restart and kexec with two cores
++
++Switch: one core, unless the kexec loader asks for two in register a3 and the
++L2 cache is on. A start from flash always has one core. When the second core
++does not come up, restart; the count of the l2-cache script and the normal
++loader then lead back to one core. When it does not see the L2 cache as on in
++its own Config2, it is held uncached before it uses any cache, and the kernel
++goes on with one core and prints the value.
++
++Linux wants to refuse a second core on this CPU revision, because it does not
++trust the data cache with aliases. Without CONFIG_HOTPLUG_CPU
++smp_prepare_cpus() takes that back. This is known and left as it is: whether
++it matters here is what the trial has to show.
++
++Restart: machine_restart() calls the board before smp_send_stop(), and the
++board switches the L2 cache off. A second core has to leave before: it writes
++its first-level cache back, leaves the coherent domain and waits in uncached
++code. The first core watches the coherence register of the other for 0.1 s at
++most. With one core online nothing changes.
++After a panic smp_send_stop() has stopped the second core before and marked it
++offline, so it takes the same way out from there (found by Pickle).
++
++kexec: without CONFIG_HOTPLUG_CPU a second 1074Kc core is not stopped and
++runs into the relocation code. Refuse to load an image once it was started.
++
++The way out of coherence follows OpenWrt's patch 934 for ramips by Rany Hany.
++Faults confirmed, idea of the switch and first version of the parking by Codex
++(OpenAI, gpt-6.2-sol). Refusing instead of changing the L2 bypass bit: Codex
++(gpt-6.3-astra). This version written by Claude (Anthropic, Opus 5.6).
++Not run with two cores yet.
++---
++--- a/arch/mips/generic/board-realtek.c
+++++ b/arch/mips/generic/board-realtek.c
++@@ -3,18 +3,24 @@
++  * Copyright (C) 2024 Allied Telesis
++  */
++ 
+++#include <linux/delay.h>
++ #include <linux/errno.h>
++ #include <linux/irqflags.h>
++ #include <linux/libfdt.h>
++ #include <linux/memblock.h>
++ #include <linux/printk.h>
++ #include <linux/sizes.h>
+++#include <linux/smp.h>
+++#include <linux/string.h>
++ #include <linux/swiotlb.h>
++ #include <linux/types.h>
++ 
++ #include <asm/fw/fw.h>
++ #include <asm/machine.h>
+++#include <asm/mips-cps.h>
+++#include <asm/mipsregs.h>
++ #include <asm/reboot.h>
+++#include <asm/smp-cps.h>
++ 
++ #include <mach-rtl-otto.h>
++ 
++@@ -378,8 +384,39 @@
++ 	return 0;
++ }
++ 
+++/*
+++ * One core unless the loader asks for two in a3, which only the kexec loader
+++ * for that purpose does (l2-cache two-cores). Its kernel has the L2 cache on;
+++ * without the cache stay at one. A start from flash always has one core.
+++ */
+++#define RTL8198C_TWO_CORES	0x8198c002
+++
+++static __init int rtl8198c_two_cores(void *fdt)
+++{
+++	int chosen, len;
+++	char *args, *max;
+++
+++	if (!IS_ENABLED(CONFIG_RTL8198C) || fw_arg3 != RTL8198C_TWO_CORES ||
+++	    fdt_node_check_compatible(fdt, 0, "realtek,rtl8198c-soc"))
+++		return 0;
+++	if (read_c0_config2() != RTL8198C_CONFIG2_L2_ON) {
+++		pr_warn("two cores asked for, but the L2 cache is off\n");
+++		return 0;
+++	}
+++
+++	chosen = fdt_path_offset(fdt, "/chosen");
+++	args = chosen < 0 ? NULL : fdt_getprop_w(fdt, chosen, "bootargs", &len);
+++	max = args ? strstr(args, "maxcpus=1") : NULL;
+++	if (max)
+++		max[sizeof("maxcpus=1") - 2] = '2';
+++	pr_info("two cores asked for%s\n", max ? "" : ", but no maxcpus=1 found");
+++
+++	return 0;
+++}
+++
++ static const struct mips_fdt_fixup realtek_fdt_fixups[] __initconst = {
++ 	{ realtek_add_initrd, "add initrd" },
+++	{ rtl8198c_two_cores, "start two cores" },
++ 	{},
++ };
++ 
++@@ -450,6 +487,55 @@
++ 
++ /* rtl8198c-reset.S */
++ void __noreturn rtl8198c_cache_off_and_reset(void);
+++void __noreturn rtl8198c_park_core(void __iomem *coherence, u32 self);
+++
+++#ifdef CONFIG_MIPS_CPS
+++#define GCR_CL_COHERENCE	0x2008
+++
+++/* also for smp_send_stop(), that is after a panic */
+++void __noreturn rtl8198c_park_this_core(void *unused)
+++{
+++	local_irq_disable();
+++	clear_c0_status(ST0_IM);
+++	rtl8198c_park_core(mips_gcr_base + GCR_CL_COHERENCE,
+++			   BIT(cpu_core(&current_cpu_data)));
+++}
+++
+++/*
+++ * The other core has to be out of the way before the L2 cache goes: it writes
+++ * its cache back, leaves the coherent domain and waits in uncached code. The
+++ * online mask changes too early to tell, the coherence register does not. No
+++ * answer within 0.1 s: go on, the reset is the only way out then.
+++ */
+++static void rtl8198c_stop_other_core(void)
+++{
+++	static call_single_data_t csd = CSD_INIT(rtl8198c_park_this_core, NULL);
+++	unsigned int other = smp_processor_id() ^ 1;
+++	int i;
+++
+++	if (!rtl8198c_core1_tried || other >= nr_cpu_ids || !mips_cm_present())
+++		return;
+++
+++	/* offline: after a panic it is on its way out already, so only wait */
+++	if (cpu_online(other))
+++		smp_call_function_single_async(other, &csd);
+++	for (i = 0; i < 1000; i++) {
+++		u32 coherence;
+++
+++		mips_cm_lock_other_cpu(other, CM_GCR_Cx_OTHER_BLOCK_LOCAL);
+++		coherence = read_gcr_co_coherence();
+++		mips_cm_unlock_other();
+++		if (!coherence)
+++			return;
+++		udelay(100);
+++	}
+++	pr_emerg("CPU%u did not stop\n", other);
+++}
+++#else
+++static void rtl8198c_stop_other_core(void)
+++{
+++}
+++#endif
++ 
++ static void rtl8198c_restart(char *command)
++ {
++@@ -457,6 +543,7 @@
++ 	 * watchdog reset the SoC. The L2 cache is switched off before.
++ 	 */
++ 	local_irq_disable();
+++	rtl8198c_stop_other_core();
++ 	soc_w32(0, 0x3000);		/* GIMR */
++ 	rtl8198c_cache_off_and_reset();
++ }
++--- a/arch/mips/generic/rtl8198c-reset.S
+++++ b/arch/mips/generic/rtl8198c-reset.S
++@@ -101,4 +101,61 @@
++ 	 nop
++ .Lend:
++ 	END(rtl8198c_cache_off_and_reset)
+++
+++#ifdef CONFIG_MIPS_CPS
+++/*
+++ * a0: uncached address of the core's own coherence register, a1: bit of this
+++ * core. Interrupts are off and masked. Does not return and uses no stack: once
+++ * the first-level cache is empty, this core writes nothing cached any more.
+++ */
+++LEAF(rtl8198c_park_core)
+++	mfc0	t0, $26, 0
+++	li	t1, ~ERRCTL_WST_SPR
+++	and	t0, t0, t1
+++	mtc0	t0, $26, 0
+++	ehb
+++
+++	lui	t0, 0x8000
+++	li	t1, (0x80000000 + L1_COVER)
+++1:	cache	INDEX_WB_INV_D, 0(t0)
+++	addiu	t0, t0, CACHE_LINE
+++	bne	t0, t1, 1b
+++	 nop
+++	sync
+++
+++	bal	2f
+++	 nop
+++2:	addiu	t2, ra, (.Lpark - 2b)
+++	/* with the L2 on, the code below may not be in memory yet */
+++	mfc0	t5, $16, 2
+++	li	t0, L2_CONFIG_ON
+++	bne	t5, t0, 4f
+++	 addiu	t1, ra, (.Lpark_end - 2b)
+++	li	t0, -CACHE_LINE
+++	and	t0, t2, t0
+++3:	cache	HIT_WB_INV_SD, 0(t0)
+++	addiu	t0, t0, CACHE_LINE
+++	sltu	t3, t0, t1
+++	bnez	t3, 3b
+++	 nop
+++	sync
+++4:	lui	t1, 0x2000
+++	or	t2, t2, t1
+++	jr.hb	t2
+++	 nop
+++
+++.Lpark:
+++	/* to this core alone first, then out, as in patch 934 for ramips */
+++	sw	a1, 0(a0)
+++	lw	t0, 0(a0)
+++	sync
+++	sw	zero, 0(a0)
+++	lw	t0, 0(a0)
+++	sync
+++5:	wait
+++	b	5b
+++	 nop
+++.Lpark_end:
+++	END(rtl8198c_park_core)
+++#endif
++ 	.set	pop
++--- a/arch/mips/include/asm/smp-cps.h
+++++ b/arch/mips/include/asm/smp-cps.h
++@@ -8,6 +8,9 @@
++ #define __MIPS_ASM_SMP_CPS_H__
++ 
++ #define CPS_ENTRY_PATCH_INSNS	6
+++
+++/* Config2 of a RTL8198C core with the L2 cache on */
+++#define RTL8198C_CONFIG2_L2_ON	0x80000547
++ 
++ #ifndef __ASSEMBLER__
++ 
++@@ -45,6 +48,11 @@
++ extern void excep_intex(void);
++ extern void excep_ejtag(void);
++ 
+++#ifdef CONFIG_RTL8198C
+++extern bool rtl8198c_core1_tried;
+++void __noreturn rtl8198c_park_this_core(void *unused);
+++#endif
+++
++ #ifdef CONFIG_MIPS_CPS
++ 
++ extern bool mips_cps_smp_in_use(void);
++--- a/arch/mips/kernel/cps-vec.S
+++++ b/arch/mips/kernel/cps-vec.S
++@@ -98,6 +98,25 @@
++ 	lw	s7, GCR_CL_COHERENCE_OFS(s1)
++ 	bnez	s7, 1f
++ 	 nop
+++
+++#ifdef CONFIG_RTL8198C
+++	/*
+++	 * The second core is only started when the L2 cache is on. Should this
+++	 * core see it otherwise in its own Config2, Linux would leave the L2
+++	 * out of all cache maintenance. Changing the L2 while the first core
+++	 * uses it is no option. So tell the first core the value, and with any
+++	 * other than the known one stay here, uncached and not coherent.
+++	 */
+++	mfc0	t0, CP0_CONFIG, 2
+++	PTR_LA	t1, rtl8198c_core1_config2
+++	li	t2, 0x20000000
+++	or	t1, t1, t2
+++	sw	t0, 0(t1)
+++	sync
+++	li	t1, RTL8198C_CONFIG2_L2_ON
+++2:	bne	t0, t1, 2b
+++	 nop
+++#endif
++ 
++ 	/* Initialize the L1 caches */
++ 	jal	mips_cps_cache_init
++--- a/arch/mips/kernel/machine_kexec.c
+++++ b/arch/mips/kernel/machine_kexec.c
++@@ -13,6 +13,7 @@
++ #include <asm/bootinfo.h>
++ #include <asm/cacheflush.h>
++ #include <asm/page.h>
+++#include <asm/smp-cps.h>
++ #include <linux/uaccess.h>
++ #include "machine_kexec.h"
++ 
++@@ -202,6 +203,15 @@
++ #ifdef CONFIG_SMP
++ 	if (!kexec_nonboot_cpu_func())
++ 		return -EINVAL;
+++	/*
+++	 * Without CONFIG_HOTPLUG_CPU nothing stops a second 1074Kc core. It
+++	 * would run the relocation code together with the first one. The same
+++	 * for one that was started and refused in cps-vec.S.
+++	 */
+++#ifdef CONFIG_RTL8198C
+++	if (rtl8198c_core1_tried)
+++		return -EBUSY;
+++#endif
++ #endif
++ 
++ 	kexec_image_info(kimage);
++--- a/arch/mips/kernel/smp-cps.c
+++++ b/arch/mips/kernel/smp-cps.c
++@@ -578,6 +578,9 @@
++ 				mdelay(10);
++ 				continue;
++ 			}
+++			/* let __cpu_up() run into its limit and restart */
+++			if (IS_ENABLED(CONFIG_RTL8198C))
+++				break;
++ 
++ 			pr_warn("Waiting for core %u to start... STAT_CONF=0x%x\n",
++ 				core, stat);
++--- a/arch/mips/kernel/smp.c
+++++ b/arch/mips/kernel/smp.c
++@@ -37,6 +37,7 @@
++ #include <asm/mmu_context.h>
++ #include <asm/time.h>
++ #include <asm/setup.h>
+++#include <asm/smp-cps.h>
++ #include <asm/maar.h>
++ 
++ int __cpu_number_map[CONFIG_MIPS_NR_CPU_NR_MAP];   /* Map physical to logical */
++@@ -424,6 +425,10 @@
++ 	calculate_cpu_foreign_map();
++ 	local_irq_disable();
++ 	rcutree_report_cpu_dead();
+++#ifdef CONFIG_RTL8198C
+++	/* the restart after a panic switches the L2 cache off */
+++	rtl8198c_park_this_core(NULL);
+++#endif
++ 	while (1);
++ }
++ 
++@@ -466,10 +471,24 @@
++ 	return mp_ops->boot_secondary(cpu, tidle);
++ }
++ #else
+++#ifdef CONFIG_RTL8198C
+++/* Config2 as the second core found it, see cps-vec.S; a cache line of its own */
+++u32 rtl8198c_core1_config2[8] __aligned(32);
+++bool rtl8198c_core1_tried;
+++#endif
+++
++ int __cpu_up(unsigned int cpu, struct task_struct *tidle)
++ {
++ 	int err;
++ 
+++#ifdef CONFIG_RTL8198C
+++	u32 config2;
+++
+++	rtl8198c_core1_tried = true;
+++	/* written uncached by the other core, so no cached copy may be left */
+++	dma_cache_wback_inv((unsigned long)rtl8198c_core1_config2,
+++			    sizeof(rtl8198c_core1_config2));
+++#endif
++ 	err = mp_ops->boot_secondary(cpu, tidle);
++ 	if (err)
++ 		return err;
++@@ -478,11 +497,27 @@
++ 	if (!wait_for_completion_timeout(&cpu_starting,
++ 					 msecs_to_jiffies(1000))) {
++ 		pr_crit("CPU%u: failed to start\n", cpu);
+++#ifdef CONFIG_RTL8198C
+++		config2 = *(volatile u32 *)CKSEG1ADDR(rtl8198c_core1_config2);
+++		pr_crit("CPU%u: Config2 %08x\n", cpu, config2);
+++		/* It waits in cps-vec.S for good, go on with one core. */
+++		if (config2 && config2 != RTL8198C_CONFIG2_L2_ON)
+++			return -EIO;
+++		/* It may still wake up. A restart ends with one core. */
+++		panic("second core did not start");
+++#endif
++ 		return -EIO;
++ 	}
++ 
++ 	/* Wait for CPU to finish startup & mark itself online before return */
+++#ifdef CONFIG_RTL8198C
+++	if (!wait_for_completion_timeout(&cpu_running, 5 * HZ))
+++		panic("second core did not come online");
+++	pr_info("CPU%u: Config2 %08x\n", cpu,
+++		*(volatile u32 *)CKSEG1ADDR(rtl8198c_core1_config2));
+++#else
++ 	wait_for_completion(&cpu_running);
+++#endif
++ 	return 0;
++ }
++ #endif
+diff --git a/target/linux/realtek/rtl8198c/base-files/usr/lib/l2-cache/head-two-cores.elf b/target/linux/realtek/rtl8198c/base-files/usr/lib/l2-cache/head-two-cores.elf
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9d2d8fe22a13f8ff1b7fc1ff6b07fd86a95d983
+GIT binary patch
+literal 23340
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache b/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache
+index acb0c8f..2d7d5f3 100755
+--- a/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache
++++ b/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache
+@@ -6,6 +6,7 @@
+ #   l2-cache status
+ #   l2-cache start        called early at every start, before the Wi-Fi drivers
+ #   l2-cache good         after an hour with the cache on, wait for a ping reply
++#   l2-cache two-cores    use both CPU cores at the next start only, a trial
+ #   l2-cache leave        called at a planned restart: this start does not count
+ #
+ # The flash always starts with the cache off. "tries" clears after an hour
+@@ -16,6 +17,7 @@
+ # cache is off until someone switches it on for the new kernel.
+ D=/etc/l2-cache
+ HEAD=/usr/lib/l2-cache/head.elf		# ELF header and loader, see make-l2-head.sh
++HEAD2=/usr/lib/l2-cache/head-two-cores.elf	# the same, but asks the kernel for both cores
+ ROOM=3145728				# kernel space that the loader was linked for
+ SKIP=16788				# in flash: 16 bytes of header, loader of 0x4184
+ IMG=/tmp/l2.elf
+@@ -97,6 +99,16 @@ start() {
+ 	local m n size i w bomb
+ 
+ 	if active; then
++		# a trial must not be able to write damaged data into the settings
++		if [ "$(grep -c ^processor /proc/cpuinfo)" -gt 1 ]; then
++			sync
++			if mount -o remount,ro /overlay && grep -qE ' /overlay jffs2 ro[, ]' /proc/mounts; then
++				say "two cores, settings are read-only"
++			else
++				say "two cores, but settings are writable: back to one core"
++				reboot -n -f
++			fi
++		fi
+ 		say "on, unconfirmed starts: $(tries) of $LIMIT"
+ 		(sleep 3600; exec "$0" good) > /dev/null 2>&1 < /dev/null &
+ 		exit 0
+@@ -119,6 +131,14 @@ start() {
+ 	kernel || no "no usable kernel in flash"
+ 	[ "$(payload | sum)" = "$(cat $D/on)" ] || no "not switched on for this kernel"
+ 
++	# removed before the jump: whatever happens, the start after this has one core
++	if [ -e $D/two-cores ]; then
++		rm -f $D/two-cores && sync && echo 3 > /proc/sys/vm/drop_caches && [ ! -e $D/two-cores ] ||
++			no "trial with two cores not cleared"
++		HEAD=$HEAD2
++		say "trial: two cores"
++	fi
++
+ 	# image: loader, the compressed kernel from flash, zeros up to ROOM
+ 	{ cat $HEAD && payload && head -c $((ROOM - size)) /dev/zero; } > $IMG || no "image not written"
+ 	i=$(wc -c < $HEAD)
+@@ -158,10 +178,15 @@ on)
+ 	kernel || { echo "no usable kernel in flash"; exit 1; }
+ 	mkdir -p $D && count 0 && payload | sum > $D/on && sync && [ "$(payload | sum)" = "$(cat $D/on)" ] &&
+ 		echo "on from the next start" || { rm -f $D/on; echo "failed, stays off"; exit 1; };;
+-off) rm -f $D/on; echo "off from the next start";;
++two-cores)
++	[ -e $D/on ] && [ -s $HEAD2 ] && touch $D/two-cores && sync && echo "two cores at the next start, once, settings read-only" ||
++		{ echo "failed, needs the cache switched on"; exit 1; };;
++off) rm -f $D/on $D/two-cores; echo "off from the next start";;
+ status)
+ 	active && echo "cache: on" || echo "cache: off"
+ 	[ -e $D/on ] && echo "wanted: on" || echo "wanted: off"
++	echo "cores: $(grep -c ^processor /proc/cpuinfo)"
++	[ ! -e $D/two-cores ] || echo "next start: two cores, once"
+ 	[ ! -e $D/on ] || echo "unconfirmed starts: $(tries) of $LIMIT";;
+-*) sed -n '5,11p' "$0"; exit 1;;
++*) sed -n '5,12p' "$0"; exit 1;;
+ esac

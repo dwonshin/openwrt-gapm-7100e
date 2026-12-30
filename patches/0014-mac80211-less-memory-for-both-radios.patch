@@ -1,0 +1,159 @@
+diff --git a/package/kernel/mac80211/patches/rtl/143-rtw88-no-c2h-rx-ring.patch b/package/kernel/mac80211/patches/rtl/143-rtw88-no-c2h-rx-ring.patch
+new file mode 100644
+index 0000000..7d07967
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/143-rtw88-no-c2h-rx-ring.patch
+@@ -0,0 +1,25 @@
++Subject: [PATCH] wifi: rtw88: pci: drop the unused C2H receive ring
++
++The driver sets up two receive rings, but gives only the address of the first
++one, RTW_RX_QUEUE_MPDU, to the device. Reports of the firmware (C2H) arrive in
++that ring too and are told apart by the descriptor. The second ring is filled
++with 512 buffers of 11478 bytes, which take 16 KiB each, and never used: 8 MiB,
++6 % of the memory of a router with 128 MiB.
++
++Remove the ring. All loops run to RTK_MAX_RX_QUEUE_NUM and follow by themselves.
++
++Found by reading. Not built, not tested.
++
++Assisted-by: Claude (Anthropic, Opus 5.6)
++
++---
++--- a/drivers/net/wireless/realtek/rtw88/main.h
+++++ b/drivers/net/wireless/realtek/rtw88/main.h
++@@ -216,7 +216,6 @@ enum rtw_rx_queue_type {
++ 
++ enum rtw_rx_queue_type {
++ 	RTW_RX_QUEUE_MPDU = 0x0,
++-	RTW_RX_QUEUE_C2H = 0x1,
++ 	/* keep it last */
++ 	RTK_MAX_RX_QUEUE_NUM
++ };
+diff --git a/package/kernel/mac80211/patches/rtl/144-rtlwifi-8192ee-no-command-rx-ring.patch b/package/kernel/mac80211/patches/rtl/144-rtlwifi-8192ee-no-command-rx-ring.patch
+new file mode 100644
+index 0000000..ea30fda
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/144-rtlwifi-8192ee-no-command-rx-ring.patch
+@@ -0,0 +1,76 @@
++Subject: [PATCH] wifi: rtlwifi: pci: no command ring for chips with the new flow
++
++rtl_pci fills two receive rings with 512 buffers of 9100 bytes, 16 KiB each in
++memory. The second one is for command packets. Of all chips here only RTL8192SE
++gives its address to the device. RTL8192EE, the only chip in the tree with
++use_new_trx_flow, has one receive ring address, its interrupt handler reads
++ring 0 only, and reports of the firmware arrive there as C2H_PACKET. The second
++ring costs 8 MiB for nothing, also while the radio is off, because the rings
++live from probe to remove.
++
++Skip it for these chips. The others keep both rings: RTL8192SE needs it, the
++rest is not tested here. rtl_pci_reset_trx_ring() needs no change, with the new
++flow it only sets the index of the receive rings to 0.
++
++Found by reading. Not built, not tested.
++
++Assisted-by: Claude (Anthropic, Opus 5.6)
++
++---
++--- a/drivers/net/wireless/realtek/rtlwifi/pci.c
+++++ b/drivers/net/wireless/realtek/rtlwifi/pci.c
++@@ -1231,6 +1231,15 @@ static int _rtl_pci_init_tx_ring(struct ieee80211_hw *
++ 		}
++ 	}
++ 	return 0;
+++}
+++
+++/* Chips with the new flow take the address of one RX ring only. Reports of the
+++ * firmware arrive there too, so the ring for commands would never be used.
+++ */
+++static int _rtl_pci_rx_ring_num(struct rtl_priv *rtlpriv)
+++{
+++	return rtlpriv->use_new_trx_flow ? RTL_PCI_RX_MPDU_QUEUE + 1 :
+++					   RTL_PCI_MAX_RX_QUEUE;
++ }
++ 
++ static int _rtl_pci_init_rx_ring(struct ieee80211_hw *hw, int rxring_idx)
++@@ -1368,13 +1377,14 @@ static int _rtl_pci_init_trx_ring(struct ieee80211_hw 
++ static int _rtl_pci_init_trx_ring(struct ieee80211_hw *hw)
++ {
++ 	struct rtl_pci *rtlpci = rtl_pcidev(rtl_pcipriv(hw));
+++	int rx_rings = _rtl_pci_rx_ring_num(rtl_priv(hw));
++ 	int ret;
++ 	int i, rxring_idx;
++ 
++ 	/* rxring_idx 0:RX_MPDU_QUEUE
++ 	 * rxring_idx 1:RX_CMD_QUEUE
++ 	 */
++-	for (rxring_idx = 0; rxring_idx < RTL_PCI_MAX_RX_QUEUE; rxring_idx++) {
+++	for (rxring_idx = 0; rxring_idx < rx_rings; rxring_idx++) {
++ 		ret = _rtl_pci_init_rx_ring(hw, rxring_idx);
++ 		if (ret)
++ 			return ret;
++@@ -1389,7 +1399,7 @@ err_free_rings:
++ 	return 0;
++ 
++ err_free_rings:
++-	for (rxring_idx = 0; rxring_idx < RTL_PCI_MAX_RX_QUEUE; rxring_idx++)
+++	for (rxring_idx = 0; rxring_idx < rx_rings; rxring_idx++)
++ 		_rtl_pci_free_rx_ring(hw, rxring_idx);
++ 
++ 	for (i = 0; i < RTL_PCI_MAX_TX_QUEUE_COUNT; i++)
++@@ -1402,10 +1412,11 @@ static int _rtl_pci_deinit_trx_ring(struct ieee80211_h
++ 
++ static int _rtl_pci_deinit_trx_ring(struct ieee80211_hw *hw)
++ {
++-	u32 i, rxring_idx;
+++	int rx_rings = _rtl_pci_rx_ring_num(rtl_priv(hw));
+++	int i, rxring_idx;
++ 
++ 	/*free rx rings */
++-	for (rxring_idx = 0; rxring_idx < RTL_PCI_MAX_RX_QUEUE; rxring_idx++)
+++	for (rxring_idx = 0; rxring_idx < rx_rings; rxring_idx++)
++ 		_rtl_pci_free_rx_ring(hw, rxring_idx);
++ 
++ 	/*free tx rings */
+diff --git a/package/kernel/mac80211/patches/subsys/950-mac80211-txq-memory-limit-with-ram.patch b/package/kernel/mac80211/patches/subsys/950-mac80211-txq-memory-limit-with-ram.patch
+new file mode 100644
+index 0000000..b99e009
+--- /dev/null
++++ b/package/kernel/mac80211/patches/subsys/950-mac80211-txq-memory-limit-with-ram.patch
+@@ -0,0 +1,31 @@
++From: Hsiu-Chi Tsai <hctsai@linux.com>
++Subject: mac80211: scale the TXQ memory limit with RAM
++
++Taken from openwrt/openwrt pull request 25733 (open on 2026-12-30), refreshed
++for this tree. Caps the default limit of each wiphy at 1/32 of MemTotal,
++about 3.7 MiB here instead of 16 MiB (VHT) and 4 MiB.
++
++Refreshed-by: Claude (Opus 5.6) for the GAPM-7100E
++---
++--- a/net/mac80211/tx.c
+++++ b/net/mac80211/tx.c
++@@ -1722,6 +1722,7 @@
++ 	int i;
++ 	bool supp_vht = false;
++ 	enum nl80211_band band;
+++	u64 limit;
++ 
++ 	ret = fq_init(fq, 4096);
++ 	if (ret)
++@@ -1743,6 +1744,11 @@
++ 
++ 	if (!supp_vht)
++ 		fq->memory_limit = 4 << 20; /* 4 Mbytes */
+++
+++	/* Keep the queues within 1/32 of RAM on small systems. */
+++	limit = (u64)totalram_pages() * PAGE_SIZE / 32;
+++	if (limit < fq->memory_limit)
+++		fq->memory_limit = limit;
++ 
++ 	codel_params_init(&local->cparams);
++ 	local->cparams.interval = MS2TIME(100);
+diff --git a/target/linux/realtek/base-files/etc/sysctl.d/12-watermark.conf b/target/linux/realtek/base-files/etc/sysctl.d/12-watermark.conf
+new file mode 100644
+index 0000000..465f1c8
+--- /dev/null
++++ b/target/linux/realtek/base-files/etc/sysctl.d/12-watermark.conf
+@@ -0,0 +1,3 @@
++# With 128 MB the boost can withhold up to 36 MB and make the OOM killer
++# stop hostapd although memory is free. See openwrt/openwrt pull 27280.
++vm.watermark_boost_factor=0
