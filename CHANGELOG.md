@@ -2,6 +2,20 @@
 
 Newest first. All versions are test versions. [한국어](#한국어)
 
+## test-2026-12-31
+
+- **Hardware NAT, on by itself.** The switch forwards wired IPv4 traffic without the processor. Measured by wire through WAN, one run: 585 Mbit/s down and 569 up before, 828 and 937 with it. It is only on as a main router and stays off with port forwards. An update switches it on too, unless the firewall setting `flow_offloading_hw` was set before (`patches/0016`).
+- **A slow wired device no longer takes the whole send queue.** In one test a gigabit device got 240 Mbit/s beside a loaded 100 Mbit/s device, before it was about 20 (`patches/0015`).
+- **5 GHz is checked after each start of the access point.** If the receiver is deaf, the radio restarts, three times at most. A safety net; the cause is not known.
+- **Statistics pages** in LuCI: traffic and load (`luci-app-statistics`), traffic per device (`luci-app-nlbwmon`). They need about 2 MB of memory or more.
+- **Kernel: old instructions could stay in the cache after a program had ended** and be run by the next one. Shown with a test program on the author's router. The instruction cache is now emptied when a program ends (`patches/0017`).
+- `l2-cache two-cores` lasts now, `l2-cache two-cores once` is the old meaning, `l2-cache one-core` goes back. Both the cache and the second core are **still off at first and experimental**: [read this first](docs/l2-cache.md#the-second-cpu-core-experimental).
+- New command `router-mode` to change between two stored sets of settings, main router and bridge. **Not used on hardware yet.**
+
+Tested by the author on 2026-12-31: the update with settings kept (from a version that was not published), seven checks of memory and network without an error, 5 GHz at 40 MHz, wired internet 550 Mbit/s on fast.com with hardware NAT. **Not tested:** longer use, the wireless bridge and 2.4 GHz speed with this version, hardware NAT together with two cores beyond normal use of some hours, moving a cable to another port during a connection, `router-mode`, a direct update from `test-2026-12-30`. This version is some hours old.
+
+After an update the second-level cache is off until you give `l2-cache on` again.
+
 ## test-2026-12-30
 
 - **About 16 MB more free memory.** Both Wi-Fi drivers held 8 MB each for a receive buffer that the chip never uses. Measured on the author's router, one core, as a router: memory held by drivers 45.8 MB before, 29.8 MB after (`patches/0014`).
@@ -91,6 +105,20 @@ First public version.
 ---
 
 ## 한국어
+
+### test-2026-12-31
+
+- **하드웨어 NAT가 저절로 켜집니다.** 유선 IPv4 통신을 CPU 대신 스위치 칩이 넘깁니다. 유선으로 WAN을 거쳐 한 번씩 재 보니 받기 585, 보내기 569Mbps이던 것이 828, 937Mbps가 됐습니다. 메인 공유기로 쓸 때만 켜지고, 포트 포워딩이 있으면 꺼집니다. 업데이트해도 켜집니다. 방화벽 설정 `flow_offloading_hw`를 전에 직접 정해 두었다면 그대로 둡니다(`patches/0016`).
+- **느린 유선 기기가 보내기 줄을 혼자 차지하지 못합니다.** 100Mbps 기기가 최고 속도로 받는 동안 다른 기가비트 기기가 전에는 20Mbps쯤이었는데, 한 번 재 보니 240Mbps가 나왔습니다(`patches/0015`).
+- **AP가 켜질 때마다 5GHz 수신을 확인합니다.** 먹통이면 최대 세 번까지 무선을 다시 켭니다. 원인을 고친 것은 아니고 안전장치입니다.
+- LuCI에 **통계 화면**이 생겼습니다. 통신량과 부하(`luci-app-statistics`), 기기별 사용량(`luci-app-nlbwmon`)입니다. 메모리를 약 2MB 이상 더 씁니다.
+- **커널: 끝난 프로그램의 옛 명령이 캐시에 남아 다음 프로그램에서 실행될 수 있던 문제를 고쳤습니다.** 제 공유기에서 시험 프로그램으로 확인했습니다. 이제 프로그램이 끝나면 명령 캐시를 비웁니다(`patches/0017`).
+- `l2-cache two-cores`는 이제 계속 유지됩니다. 전처럼 한 번만 켜려면 `l2-cache two-cores once`, 되돌리려면 `l2-cache one-core`입니다. L2 캐시와 두 번째 코어는 **여전히 처음에는 꺼져 있고 시험용입니다.** [설명(영어)](docs/l2-cache.md#the-second-cpu-core-experimental)을 먼저 읽어 주세요.
+- 메인 공유기와 브리지 설정을 저장해 두고 바꾸는 `router-mode` 명령이 들어 있습니다. **실제 공유기에서 아직 써 보지 않았습니다.**
+
+2026년 12월 31일에 제가 확인한 것: 설정을 남긴 업데이트(공개하지 않은 버전에서), 메모리와 네트워크 점검 7가지(오류 없음), 5GHz 40MHz, 하드웨어 NAT로 fast.com 유선 550Mbps. **시험하지 않은 것:** 오래 쓰기, 이 버전에서 무선 브리지와 2.4GHz 속도, 하드웨어 NAT와 두 코어를 함께 켠 점검(몇 시간 평소처럼 쓴 것이 전부), 통신 중에 랜선을 다른 포트로 옮기기, `router-mode`, `test-2026-12-30`에서 바로 올리는 업데이트. 이 버전은 나온 지 몇 시간밖에 안 됐습니다.
+
+업데이트하면 L2 캐시가 꺼집니다. `l2-cache on`을 다시 입력하세요.
 
 ### test-2026-12-30
 

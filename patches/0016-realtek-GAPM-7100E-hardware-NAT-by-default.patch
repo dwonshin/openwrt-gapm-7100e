@@ -1,0 +1,569 @@
+From: Claude (Anthropic) <noreply@anthropic.com>
+Subject: [PATCH] realtek: GAPM-7100E: hardware NAT by default, lasting choice of two cores
+
+gapm-hwnat switches the forwarding engine of the switch on when the router is
+the main router and the firewall setting flow_offloading_hw is set, which is
+now the default. It stays off with port forwards, as a bridge and without the
+second-level cache when that was asked for. Only flows between two wired
+ports get rows. One lock covers the shared switch registers.
+
+"l2-cache two-cores" lasts now, "two-cores once" is the old trial, "one-core"
+goes back. After two unconfirmed starts one core is used.
+
+router-mode changes between two stored sets of settings. Not used on hardware.
+
+Code by Claude (Anthropic), review by Codex (OpenAI).
+---
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
+index c079233..758cc6b 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
+@@ -369,6 +369,7 @@ int rtl8198c_l2_fdb_del(const u8 *mac, u32 fid);
+ void rtl8198c_netif_table_write(struct rtl8198c_eth *eth, u32 idx, const u8 *mac, u32 vid, u32 mtu, bool route);
+ void rtl8198c_netif_vlan_init(struct rtl8198c_eth *eth, const u8 macs[][ETH_ALEN]);
+ int rtl8198c_switch_l2_init(const u8 macs[][ETH_ALEN]);
++void rtl8198c_sys_rmw(u32 reg, u32 clear, u32 set);
+ void rtl8198c_taci_init_begin(void);
+ bool rtl8198c_taci_init_end(void);
+ void rtl8198c_mdio_init_begin(void);
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_acl.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_acl.c
+index c59af9f..bf5b8c6 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_acl.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_acl.c
+@@ -129,7 +129,7 @@ void rtl8198c_acl_init(struct rtl8198c_eth *eth)
+ 	acl_program(eth);
+ 	/* Enable only after the table and both ranges are in place: the
+ 	 * default action of an empty engine is not "permit". */
+-	sys_w32(MSCR, sys_r32(MSCR) | MSCR_EN_IN_ACL);
++	rtl8198c_sys_rmw(MSCR, 0, MSCR_EN_IN_ACL);
+ }
+ 
+ 
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c
+index 6616625..03f8e4a 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_core.c
+@@ -575,6 +575,9 @@ static int eth_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_napi;
+ 
++	/* A flowtable can bind to a port as soon as it is registered. */
++	mutex_init(&eth->l4.lock);
++
+ 	/* Hold RTNL through publication so userspace cannot race an early
+ 	 * ndo_open after seeing the first port registration notification. */
+ 	rtnl_lock();
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l2.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l2.c
+index 142acce..e91a7a5 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l2.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l2.c
+@@ -32,6 +32,21 @@ static int l2_table_clear(void)
+ 	return 0;
+ }
+ 
++/* MSCR, SWTCR0, SWTCR1 and TEACR are shared by paths that hold different
++ * mutexes: table access, the L4 engine, spanning tree and ageing.  With two
++ * cores a plain read-modify-write can put back a bit that the other core just
++ * changed, so every runtime change of these registers goes through here. */
++static DEFINE_SPINLOCK(sys_rmw_lock);
++
++void rtl8198c_sys_rmw(u32 reg, u32 clear, u32 set)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&sys_rmw_lock, flags);
++	sys_w32(reg, (sys_r32(reg) & ~clear) | set);
++	spin_unlock_irqrestore(&sys_rmw_lock, flags);
++}
++
+ /* Every switch table goes through this one engine: stop the table lookup
+  * unit, fill the TCRs, issue the command, restart it.  Two interleaved
+  * sequences would clobber each other's command and data registers, so all
+@@ -79,15 +94,13 @@ static bool taci_wait(u32 reg, u32 mask, u32 expected)
+  * CMD_BITS: 0x9 = CMD_FORCE, 0x3 = CMD_ADD, 0x1 = CMD_START (read). */
+ int rtl8198c_taci_write_entry(u32 taa, const u32 e[8], u32 cmd_bits)
+ {
+-	u32 sw;
+ 	int i, ret = -ETIMEDOUT;
+ 
+ 	mutex_lock(&taci_lock);
+ 	if ((taci_initializing && taci_init_fault) ||
+ 	    !taci_wait(SWTACR, TACI_ACTION, 0))
+ 		goto unlock;
+-	sw = sys_r32(SWTCR0);
+-	sys_w32(SWTCR0, sw | BIT(18));
++	rtl8198c_sys_rmw(SWTCR0, 0, BIT(18));
+ 	if (!taci_wait(SWTCR0, BIT(19), BIT(19)) ||
+ 	    !taci_wait(SWTACR, TACI_ACTION, 0))
+ 		goto resume;
+@@ -99,7 +112,7 @@ int rtl8198c_taci_write_entry(u32 taa, const u32 e[8], u32 cmd_bits)
+ 		ret = 0;
+ resume:
+ 	/* Release the lookup stop request even if this command failed. */
+-	sys_w32(SWTCR0, sw & ~BIT(18));
++	rtl8198c_sys_rmw(SWTCR0, BIT(18), 0);
+ unlock:
+ 	mutex_unlock(&taci_lock);
+ 	return ret;
+@@ -393,13 +406,13 @@ unlock:
+  * timer: the hardware maintains the per-entry age class. */
+ static void l2_aging_set(const char *mode)
+ {
+-	u32 v = sys_r32(TEACR) & ~(L2_AGING_DISABLE | EN_L2_FAST_AGING);
++	u32 v = 0;
+ 
+ 	if (!strcmp(mode, "off"))
+-		v |= L2_AGING_DISABLE;
++		v = L2_AGING_DISABLE;
+ 	else if (!strcmp(mode, "fast"))
+-		v |= EN_L2_FAST_AGING;
+-	sys_w32(TEACR, v);
++		v = EN_L2_FAST_AGING;
++	rtl8198c_sys_rmw(TEACR, L2_AGING_DISABLE | EN_L2_FAST_AGING, v);
+ }
+ 
+ /* L2 FDB static entries via TACI with KSEG1 addresses */
+@@ -1422,9 +1435,7 @@ void rtl8198c_stp_enable(bool on)
+ {
+ 	u32 v;
+ 
+-	v = sys_r32(MSCR);
+-	v = on ? (v | MSCR_EN_STP) : (v & ~MSCR_EN_STP);
+-	sys_w32(MSCR, v);
++	rtl8198c_sys_rmw(MSCR, on ? 0 : MSCR_EN_STP, on ? MSCR_EN_STP : 0);
+ 	v = sys_r32(RMACR);
+ 	v = on ? (v | RMACR_MADDR00) : (v & ~RMACR_MADDR00);
+ 	sys_w32(RMACR, v);
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l4.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l4.c
+index 43e78eb..624bfe8 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l4.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_l4.c
+@@ -480,8 +480,6 @@ static void l4_timeout_set(u32 shift, u32 sec)
+ 
+ void rtl8198c_l4_engine(struct rtl8198c_eth *eth, bool on)
+ {
+-	u32 v;
+-
+ 	mutex_lock(&eth->l4.lock);
+ 	if (on) {
+ 		if (eth->l4.enabled)
+@@ -496,19 +494,18 @@ void rtl8198c_l4_engine(struct rtl8198c_eth *eth, bool on)
+ 		 * kernel see the first packet of every flow.  The driver owns
+ 		 * the table, so autolearn stays off while autodelete ages the
+ 		 * rows the hardware no longer sees. */
+-		v = sys_r32(SWTCR0);
+-		v &= ~(SWTCR0_NAPT_DROP_REVERSE | SWTCR0_NAPT_AUTOLEARN);
+-		v |= SWTCR0_NAPT_AUTODELETE | SWTCR0_NAPT_F2CPU;
+-		sys_w32(SWTCR0, v);
+-		sys_w32(SWTCR1, sys_r32(SWTCR1) | SWTCR1_L4_ENHASH1);
+-		sys_w32(TEACR, sys_r32(TEACR) & ~L4_AGING_DISABLE);
++		rtl8198c_sys_rmw(SWTCR0,
++				 SWTCR0_NAPT_DROP_REVERSE | SWTCR0_NAPT_AUTOLEARN,
++				 SWTCR0_NAPT_AUTODELETE | SWTCR0_NAPT_F2CPU);
++		rtl8198c_sys_rmw(SWTCR1, 0, SWTCR1_L4_ENHASH1);
++		rtl8198c_sys_rmw(TEACR, L4_AGING_DISABLE, 0);
+ 		eth->l4.enabled = true;
+-		sys_w32(MSCR, sys_r32(MSCR) | MSCR_EN_L4);
++		rtl8198c_sys_rmw(MSCR, 0, MSCR_EN_L4);
+ 	} else {
+ 		if (!eth->l4.enabled)
+ 			goto out;
+ 
+-		sys_w32(MSCR, sys_r32(MSCR) & ~MSCR_EN_L4);
++		rtl8198c_sys_rmw(MSCR, MSCR_EN_L4, 0);
+ 		eth->l4.enabled = false;
+ 		l4_flush_locked(eth);
+ 	}
+@@ -735,6 +732,41 @@ static int l4_offload_stats(struct rtl8198c_eth *eth,
+ 	return 0;
+ }
+ 
++static bool l4_port_ifindex(struct rtl8198c_eth *eth, int ifindex)
++{
++	int i;
++
++	for (i = 0; i < ETH_PORTS; i++)
++		if (eth->netdev[i] && eth->netdev[i]->ifindex == ifindex)
++			return true;
++	return false;
++}
++
++/* Both ends of the flow have to be ports of this switch.  A flow to or from a
++ * Wi-Fi device passes the CPU anyway; its two rows would only take the place
++ * of a wired flow. */
++static bool l4_flow_wired(struct rtl8198c_eth *eth, struct flow_rule *rule)
++{
++	struct flow_match_meta meta;
++	struct flow_action_entry *a;
++	bool out = false;
++	int i;
++
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
++		return false;
++	flow_rule_match_meta(rule, &meta);
++	if (!l4_port_ifindex(eth, meta.key->ingress_ifindex))
++		return false;
++	flow_action_for_each(i, a, &rule->action) {
++		if (a->id != FLOW_ACTION_REDIRECT)
++			continue;
++		if (!a->dev || !l4_port_ifindex(eth, a->dev->ifindex))
++			return false;
++		out = true;
++	}
++	return out;
++}
++
+ static int l4_offload_replace(struct rtl8198c_eth *eth,
+ 			      struct flow_cls_offload *f)
+ {
+@@ -747,6 +779,8 @@ static int l4_offload_replace(struct rtl8198c_eth *eth,
+ 		return -EOPNOTSUPP;
+ 	if (!f->rule)
+ 		return -EINVAL;
++	if (!l4_flow_wired(eth, f->rule))
++		return -EOPNOTSUPP;
+ 	err = l4_rule_tuple(f->rule, &t);
+ 	if (err)
+ 		return err;
+@@ -1122,7 +1156,6 @@ static const struct file_operations flow_offload_fops = {
+ 
+ void rtl8198c_l4_debugfs_init(struct rtl8198c_eth *eth)
+ {
+-	mutex_init(&eth->l4.lock);
+ 	debugfs_create_file("l4", 0600, eth->debugfs_dir, eth, &l4_fops);
+ 	debugfs_create_file("flow_offload", 0644, eth->debugfs_dir, eth,
+ 			    &flow_offload_fops);
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-hwnat b/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-hwnat
+new file mode 100755
+index 0000000..c4ba488
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/init.d/gapm-hwnat
+@@ -0,0 +1,13 @@
++#!/bin/sh /etc/rc.common
++# Hardware NAT of the GAPM-7100E, see /usr/sbin/gapm-hwnat.
++START=21
++USE_PROCD=1
++
++service_triggers() {
++	procd_add_reload_trigger firewall network
++	procd_add_reload_interface_trigger wan
++}
++
++start_service() { /usr/sbin/gapm-hwnat update; }
++reload_service() { /usr/sbin/gapm-hwnat update; }
++stop_service() { /usr/sbin/gapm-hwnat off; }
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/init.d/router-mode b/target/linux/realtek/rtl8198c/base-files/etc/init.d/router-mode
+new file mode 100755
+index 0000000..7e77cf6
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/init.d/router-mode
+@@ -0,0 +1,6 @@
++#!/bin/sh /etc/rc.common
++# A change of mode without "router-mode keep" ends with the next start, before the network comes up.
++START=12
++
++boot() { /usr/sbin/router-mode boot; }
++start() { :; }
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/93-gapm-hwnat b/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/93-gapm-hwnat
+new file mode 100644
+index 0000000..2e91ca4
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/93-gapm-hwnat
+@@ -0,0 +1,7 @@
++# Hardware NAT is wanted unless the owner has decided otherwise, see /usr/sbin/gapm-hwnat.
++[ -n "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" ] || uci -q batch <<X
++set firewall.@defaults[0].flow_offloading='1'
++set firewall.@defaults[0].flow_offloading_hw='1'
++commit firewall
++X
++exit 0
+diff --git a/target/linux/realtek/rtl8198c/base-files/lib/upgrade/keep.d/gapm-router-mode b/target/linux/realtek/rtl8198c/base-files/lib/upgrade/keep.d/gapm-router-mode
+new file mode 100644
+index 0000000..43695e0
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/lib/upgrade/keep.d/gapm-router-mode
+@@ -0,0 +1 @@
++/etc/router-mode/
+diff --git a/target/linux/realtek/rtl8198c/base-files/usr/sbin/gapm-hwnat b/target/linux/realtek/rtl8198c/base-files/usr/sbin/gapm-hwnat
+new file mode 100755
+index 0000000..6103725
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/usr/sbin/gapm-hwnat
+@@ -0,0 +1,77 @@
++#!/bin/sh
++# Copyright (C) 2026 Dongwon Shin
++# Written with AI assistance: code by Claude (Anthropic), review by Codex (OpenAI).
++#
++# Lets the switch of the GAPM-7100E forward and rewrite wired IPv4 TCP and UDP itself.
++#   gapm-hwnat update     on or off, as settings and mode ask for it
++#   gapm-hwnat off
++#   gapm-hwnat status
++#
++# The switch for the user is the firewall setting flow_offloading_hw. It only
++# counts as a main router with the WAN port as the way out. Stays off with port
++# forwards: the switch would send their answers out without the rewrite.
++ROOT=${ROOT:-}
++D=$ROOT/sys/kernel/debug/rtl8198c-eth/switch
++LOCK=$ROOT/var/lock/gapm-hwnat.lock
++
++say() { logger -t gapm-hwnat "$*"; }
++state() { echo "$(head -n 1 $D/route_offload)$(head -n 1 $D/flow_offload)"; }
++opt() { uci -q get "$1"; }
++
++# prints why it has to stay off, or nothing
++reason() {
++	local cfg s dev
++
++	[ "$(opt "firewall.@defaults[0].flow_offloading")" = 1 ] &&
++		[ "$(opt "firewall.@defaults[0].flow_offloading_hw")" = 1 ] || { echo "not asked for in the firewall settings"; return; }
++	# after three starts that failed, l2-cache leaves the cache off: keep everything plain then
++	[ ! -e $ROOT/etc/l2-cache/on ] || l2-cache status | grep -q '^cache: on' || { echo "plain start without the cache"; return; }
++
++	cfg=$(uci -q -X show firewall) || { echo "no firewall settings"; return; }
++	for s in $(echo "$cfg" | sed -n "s/^firewall\.\([^.=]*\)=redirect$/\1/p"); do
++		[ "$(opt "firewall.$s.enabled")" = 0 ] || { echo "port forwards"; return; }
++	done
++	cfg=$(uci -q -X show network) || { echo "no network settings"; return; }
++	for s in $(echo "$cfg" | sed -n "s/^network\.\([^.]*\)\.proto='relay'$/\1/p"); do
++		[ "$(opt "network.$s.disabled")" = 1 ] || { echo "bridge mode"; return; }
++	done
++	[ ! -e $ROOT/sys/class/net/eth0/master ] || { echo "WAN port is part of a bridge"; return; }
++	dev=$(ip -4 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | sort -u)
++	[ "$dev" = eth0 ] || echo "no way out through the WAN port"
++}
++
++turn_off() {
++	[ "$(state)" = 00 ] && return 0
++	echo 0 > $D/flow_offload
++	echo 0 > $D/route_offload
++	[ "$(state)" = 00 ]
++}
++
++turn_on() {
++	[ "$(state)" = 11 ] && return 0
++	# the rewrite has to follow at once: a routed frame alone would leave with an inside address
++	echo 1 > $D/route_offload && echo 1 > $D/flow_offload && [ "$(state)" = 11 ] && return 0
++	turn_off
++	return 1
++}
++
++[ -w $D/flow_offload ] || { [ "$1" != status ] || echo "not supported"; exit 0; }
++[ "$1" = status ] || { exec 9> $LOCK && flock 9; } || exit 1
++case "$1" in
++update)
++	old=$(state)
++	why=$(reason)
++	if [ -n "$why" ]; then
++		turn_off || { say "could not be switched off"; exit 1; }
++		[ "$old" = 00 ] || say "off: $why"
++	else
++		turn_on || { say "could not be switched on, stays off"; exit 1; }
++		[ "$old" = 11 ] || say "on"
++	fi ;;
++off)
++	turn_off || { say "could not be switched off"; exit 1; } ;;
++status)
++	why=$(reason)
++	case "$(state)" in 11) echo "on";; 00) echo "off${why:+: $why}";; *) echo "half on: $(state)";; esac ;;
++*) sed -n '6,8p' "$0"; exit 1 ;;
++esac
+diff --git a/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache b/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache
+index 0ebad8b..ff30fe1 100755
+--- a/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache
++++ b/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache
+@@ -6,13 +6,17 @@
+ #   l2-cache status
+ #   l2-cache start        called early at every start, before the Wi-Fi drivers
+ #   l2-cache good         after an hour with the cache on, wait for a ping reply
+-#   l2-cache two-cores    use both CPU cores at the next start only, a trial
++#   l2-cache two-cores    use both CPU cores at every start, settings can be changed
++#   l2-cache two-cores once    at the next start only, settings read-only: a trial
++#   l2-cache one-core     back to one CPU core from the next start on
+ #   l2-cache leave        called at a planned restart: this start does not count
+ #
+ # The flash always starts with the cache off. "tries" clears after an hour
+ # with the cache on and a ping reply. A planned restart or shutdown takes its
+ # own start back, a hang, crash or power cut does not. After 3 unconfirmed attempts, or when
+ # the count cannot be read, the cache stays off until "l2-cache on" is given again.
++# Two cores at every start: after two unconfirmed starts in a row the third one
++# uses one core. A confirmed hour with one core allows two cores again.
+ # "on" holds the checksum of the kernel it was given for: after an update the
+ # cache is off until someone switches it on for the new kernel.
+ D=/etc/l2-cache
+@@ -22,6 +26,7 @@ ROOM=3145728				# kernel space that the loader was linked for
+ SKIP=16788				# in flash: 16 bytes of header, loader of 0x4184
+ IMG=/tmp/l2.elf
+ LIMIT=3
++LIMIT2=2			# unconfirmed starts after which one core has to do
+ 
+ say() { echo "l2-cache: $*"; echo "l2-cache: $*" > /dev/kmsg; }
+ no() { rm -f $IMG; say "$*, going on without the cache"; exit 0; }
+@@ -101,8 +106,11 @@ start() {
+ 	local m n size i w bomb
+ 
+ 	if active; then
++		# the mark of a trial is gone by now, the lasting one is still there
++		if [ "$(grep -c ^processor /proc/cpuinfo)" -gt 1 ] && [ "$(cat $D/two-cores 2>/dev/null)" = always ]; then
++			say "two cores"
+ 		# a trial must not be able to write damaged data into the settings
+-		if [ "$(grep -c ^processor /proc/cpuinfo)" -gt 1 ]; then
++		elif [ "$(grep -c ^processor /proc/cpuinfo)" -gt 1 ]; then
+ 			sync
+ 			if mount -o remount,ro /overlay && grep -qE ' /overlay jffs2 ro[, ]' /proc/mounts; then
+ 				say "two cores, settings are read-only"
+@@ -133,8 +141,15 @@ start() {
+ 	kernel || no "no usable kernel in flash"
+ 	[ "$(payload | sum)" = "$(cat $D/on)" ] || no "not switched on for this kernel"
+ 
++	if [ "$(cat $D/two-cores 2>/dev/null)" = always ]; then
++		if [ "$n" -lt $LIMIT2 ] && [ -s $HEAD2 ]; then
++			HEAD=$HEAD2
++			say "two cores"
++		else
++			say "$n unconfirmed starts, one core this time"
++		fi
+ 	# removed before the jump: whatever happens, the start after this has one core
+-	if [ -e $D/two-cores ]; then
++	elif [ -e $D/two-cores ]; then
+ 		rm -f $D/two-cores && sync && echo 3 > /proc/sys/vm/drop_caches && [ ! -e $D/two-cores ] ||
+ 			no "trial with two cores not cleared"
+ 		HEAD=$HEAD2
+@@ -181,14 +196,21 @@ on)
+ 	mkdir -p $D && count 0 && payload | sum > $D/on && sync && [ "$(payload | sum)" = "$(cat $D/on)" ] &&
+ 		echo "on from the next start" || { rm -f $D/on; echo "failed, stays off"; exit 1; };;
+ two-cores)
+-	[ -e $D/on ] && [ -s $HEAD2 ] && touch $D/two-cores && sync && echo "two cores at the next start, once, settings read-only" ||
++	case "$2" in
++	'') w=always; m="two cores from the next start on";;
++	once) w=once; m="two cores at the next start, once, settings read-only";;
++	*) sed -n '5,12p' "$0"; exit 1;;
++	esac
++	[ -e $D/on ] && [ -s $HEAD2 ] && echo $w > $D/two-cores.new && mv $D/two-cores.new $D/two-cores && sync &&
++		[ "$(cat $D/two-cores)" = $w ] && echo "$m" ||
+ 		{ echo "failed, needs the cache switched on"; exit 1; };;
++one-core) rm -f $D/two-cores && sync && echo "one core from the next start on";;
+ off) rm -f $D/on $D/two-cores; echo "off from the next start";;
+ status)
+ 	active && echo "cache: on" || echo "cache: off"
+ 	[ -e $D/on ] && echo "wanted: on" || echo "wanted: off"
+ 	echo "cores: $(grep -c ^processor /proc/cpuinfo)"
+-	[ ! -e $D/two-cores ] || echo "next start: two cores, once"
++	[ ! -e $D/two-cores ] || echo "wanted cores: two, $(cat $D/two-cores)"
+ 	[ ! -e $D/on ] || echo "unconfirmed starts: $(tries) of $LIMIT";;
+ *) sed -n '5,12p' "$0"; exit 1;;
+ esac
+diff --git a/target/linux/realtek/rtl8198c/base-files/usr/sbin/router-mode b/target/linux/realtek/rtl8198c/base-files/usr/sbin/router-mode
+new file mode 100755
+index 0000000..cfb6042
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/usr/sbin/router-mode
+@@ -0,0 +1,109 @@
++#!/bin/sh
++# Copyright (C) 2026 Dongwon Shin
++# Written with AI assistance: code by Claude (Anthropic), review by Codex (OpenAI).
++#
++# GAPM-7100E: change between main router and Wi-Fi bridge, each with its own settings.
++#   router-mode main | bridge     change; goes back after 15 minutes or a restart without "keep"
++#   router-mode keep              stay in the new mode
++#   router-mode save              store the present settings for the present mode
++#   router-mode status
++#
++# The settings of the mode that is left are stored first. "waiting" names that mode and is
++# written before the first file changes, so a power cut in the middle also leads back.
++# The folders hold the Wi-Fi password, only root can read them.
++ROOT=${ROOT:-}
++CONF=$ROOT/etc/config
++SAVED=$ROOT/etc/router-mode
++WAIT=$SAVED/waiting
++FILES="network wireless dhcp firewall"
++LIMIT=${LIMIT:-900}
++
++stop() { echo "STOP: $*" >&2; logger -t router-mode "stopped: $*"; exit 1; }
++complete() { local f; for f in $FILES; do [ -s "$1/$f" ] || return 1; done; }
++
++# an active relay between LAN and Wi-Fi is the bridge
++mode() {
++	local all s
++	all=$(uci -q -X show network) && [ -n "$all" ] || { echo unknown; return; }
++	for s in $(echo "$all" | sed -n "s/^network\.\([^.]*\)\.proto='relay'$/\1/p"); do
++		[ "$(uci -q get "network.$s.disabled")" = 1 ] || { echo bridge; return; }
++	done
++	echo main
++}
++
++# $1 to $2: all copies are complete before the first file is replaced
++copy() {
++	local f
++	for f in $FILES; do cp -p "$1/$f" "$2/$f.new" && cmp -s "$1/$f" "$2/$f.new" || { rm -f "$2"/*.new; return 1; }; done
++	sync
++	for f in $FILES; do mv "$2/$f.new" "$2/$f" || return 1; done
++	sync
++}
++
++ready() {
++	grep -q ' /overlay jffs2 rw' "$ROOT/proc/mounts" || stop "settings are read-only"
++	[ -z "$(uci changes)" ] || stop "settings that are not saved yet"
++	[ ! -e "$WAIT" ] || stop "a change is waiting for keep"
++	[ "$(mode)" != unknown ] || stop "the network settings cannot be read"
++}
++# all four or none: a stored mode is never half old and half new
++save() {
++	rm -rf "$SAVED/$1.new"
++	mkdir -p "$SAVED/$1.new" && chmod 700 "$SAVED" "$SAVED/$1.new" && copy "$CONF" "$SAVED/$1.new" &&
++		rm -rf "$SAVED/$1" && mv "$SAVED/$1.new" "$SAVED/$1" && sync
++}
++
++apply() {
++	/usr/sbin/gapm-hwnat off
++	/etc/init.d/relayd stop
++	/etc/init.d/network restart
++	sleep 8
++	/etc/init.d/firewall restart
++	/etc/init.d/dnsmasq restart
++	/etc/init.d/relayd start
++	/usr/sbin/gapm-hwnat update
++}
++
++# "waiting" goes last: if this fails, the next start tries again
++back() {
++	local old
++	old=$(cat "$WAIT")
++	complete "$SAVED/$old" && copy "$SAVED/$old" "$CONF" && rm -f "$WAIT" && sync || stop "could not go back to $old"
++	logger -t router-mode "no keep, back to $old"
++}
++
++[ "$1" = status ] || { mkdir -p "$SAVED" && exec 9> "$ROOT/var/lock/router-mode.lock" && flock $([ "$1" = return ] || echo -n) 9; } || stop "busy"
++case "$1" in
++main|bridge)
++	ready
++	old=$(mode)
++	[ "$old" != "$1" ] || stop "already $1"
++	complete "$SAVED/$1" || stop "no settings stored for $1"
++	save "$old" || stop "present settings could not be stored"
++	# timer and restart of the services have to outlive the ssh connection, and must not hold the lock
++	echo "$$" > "$ROOT/tmp/router-mode.id" || stop "no room in /tmp"
++	(trap '' HUP; exec 9>&-; sleep "$LIMIT"; exec "$0" return "$$") > /dev/null 2>&1 < /dev/null &
++	echo "$old" > "$WAIT" && sync && [ "$(cat "$WAIT")" = "$old" ] || { rm -f "$WAIT"; stop "no room"; }
++	copy "$SAVED/$1" "$CONF" && [ "$(mode)" = "$1" ] || { back; stop "settings for $1 are not usable, still $old"; }
++	(trap '' HUP; exec 9>&-; sleep 2; apply) > /dev/null 2>&1 < /dev/null &
++	logger -t router-mode "$1, waiting for keep"
++	echo "$1 from now on. Run \"router-mode keep\" within $((LIMIT / 60)) minutes, or it goes back." ;;
++return)		# the timer; an older one must not end a later change
++	[ -e "$WAIT" ] && [ "$(cat "$ROOT/tmp/router-mode.id")" = "$2" ] || exit 0
++	back
++	exec 9>&-
++	apply ;;
++boot)
++	[ ! -e "$WAIT" ] || back ;;
++keep)
++	[ -e "$WAIT" ] || stop "nothing to keep"
++	rm -f "$WAIT" && sync && echo "stays $(mode)" ;;
++save)
++	ready
++	save "$(mode)" && echo "stored for $(mode)" || stop "not stored" ;;
++status)
++	echo "mode: $(mode)"
++	for m in main bridge; do complete "$SAVED/$m" && echo "stored: $m" || echo "not stored: $m"; done
++	[ ! -e "$WAIT" ] || echo "waiting for keep, else back to $(cat "$WAIT")" ;;
++*) sed -n '6,9p' "$0"; exit 1 ;;
++esac

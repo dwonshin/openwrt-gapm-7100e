@@ -1,0 +1,95 @@
+From: Claude (Anthropic) <noreply@anthropic.com>
+Subject: [PATCH] kernel: MIPS: no stale instructions in the cache after a program ends
+
+Memory of a program that has ended can be filled with other code while the
+instruction cache still holds the old one. Shown with a test program on the
+router. Flush it when the address space ends, and keep the mark that an
+address space has run on a core.
+
+Code by Claude (Anthropic), review by Codex (OpenAI).
+---
+diff --git a/target/linux/realtek/patches-6.18/909-mips-no-stale-icache-after-exit.patch b/target/linux/realtek/patches-6.18/909-mips-no-stale-icache-after-exit.patch
+new file mode 100644
+index 0000000..c30ac01
+--- /dev/null
++++ b/target/linux/realtek/patches-6.18/909-mips-no-stale-icache-after-exit.patch
+@@ -0,0 +1,79 @@
++Subject: [PATCH] MIPS: do not leave stale icache lines behind when an mm ends
++
++Nothing invalidates the icache when a page cache page is filled with other
++code: __update_cache() writes back the dcache only. The flush has to happen
++when the old mapping goes away. Two holes:
++
++- exit_mmap() calls flush_cache_mm(), which leaves the icache alone, and
++  unmaps with tlb->fullmm set, so that flush_cache_range() is not called.
++- flush_tlb_mm(), called by every fork, and drop_mmu_context() set the
++  context of a CPU the mm has run on back to 0. has_valid_asid() then skips
++  that CPU in every later flush. Use 1 as flush_tlb_range() and
++  flush_tlb_page() do: an ASID of an old version, replaced before use, but
++  still a mark that the mm has run there.
++
++Written with AI assistance: code by Claude (Anthropic), review by Codex (OpenAI).
++---
++diff -urN a/arch/mips/include/asm/mmu_context.h b/arch/mips/include/asm/mmu_context.h
++--- a/arch/mips/include/asm/mmu_context.h	2026-12-31 07:43:23.573916471 -0500
+++++ b/arch/mips/include/asm/mmu_context.h	2026-12-31 07:43:23.639524432 -0500
++@@ -225,8 +225,11 @@
++ 		write_c0_entryhi(cpu_asid(cpu, mm));
++ 		htw_start();
++ 	} else {
++-		/* will get a new context next time */
++-		set_cpu_context(cpu, mm, 0);
+++		/*
+++		 * will get a new context next time. Not 0: the icache may
+++		 * still hold code of this mm, see has_valid_asid()
+++		 */
+++		set_cpu_context(cpu, mm, 1);
++ 	}
++ 
++ 	local_irq_restore(flags);
++diff -urN a/arch/mips/kernel/smp.c b/arch/mips/kernel/smp.c
++--- a/arch/mips/kernel/smp.c	2026-12-31 07:43:23.554473081 -0500
+++++ b/arch/mips/kernel/smp.c	2026-12-31 07:43:23.639385657 -0500
++@@ -611,8 +611,14 @@
++ 		unsigned int cpu;
++ 
++ 		for_each_online_cpu(cpu) {
+++			/*
+++			 * The icache of that CPU may still hold code of this
+++			 * mm. Invalidate the ASID without it appearing to
+++			 * has_valid_asid() as if mm has been completely unused
+++			 * by that CPU, or flush_cache_range() skips it later.
+++			 */
++ 			if (cpu != smp_processor_id() && cpu_context(cpu, mm))
++-				set_cpu_context(cpu, mm, 0);
+++				set_cpu_context(cpu, mm, 1);
++ 		}
++ 	}
++ 	drop_mmu_context(mm);
++diff -urN a/arch/mips/mm/c-r4k.c b/arch/mips/mm/c-r4k.c
++--- a/arch/mips/mm/c-r4k.c	2026-12-31 07:46:12.617595098 -0500
+++++ b/arch/mips/mm/c-r4k.c	2026-12-31 07:46:12.658178663 -0500
++@@ -520,14 +520,19 @@
++ 		return;
++ 	}
++ 
++-	r4k_blast_dcache();
+++	if (cpu_has_dc_aliases || !cpu_has_ic_fills_f_dc)
+++		r4k_blast_dcache();
+++	/*
+++	 * exit_mmap() does not call flush_cache_range(). Pages with code are
+++	 * free afterwards and may be filled with other code, and nothing
+++	 * flushes the icache then.
+++	 */
+++	mb(); /* cache instructions may be reordered */
+++	r4k_blast_icache();
++ }
++ 
++ static void r4k_flush_cache_mm(struct mm_struct *mm)
++ {
++-	if (!cpu_has_dc_aliases)
++-		return;
++-
++ 	r4k_on_each_cpu(R4K_INDEX, local_r4k_flush_cache_mm, mm);
++ }
++ 

@@ -1,0 +1,341 @@
+From: Claude (Anthropic) <noreply@anthropic.com>
+Subject: [PATCH] realtek: GAPM-7100E: fair LAN ports, 5 GHz check, statistics
+
+All ports share one send queue of 255 places. A port may now hold 96 of them
+at 1000 Mbit/s, 16 at 100 and 4 at 10, so a slow device cannot fill it.
+
+gapm-5g-check looks at the 5 GHz receiver after each start of an access point
+and restarts the radio when it is deaf, three times at most.
+
+With two cores the wired interrupt goes to the second one. The packages for
+the statistics pages are part of the image.
+
+Code by Claude (Anthropic), review by Codex (OpenAI).
+---
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
+index 46db335..c079233 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c.h
+@@ -85,6 +85,14 @@ struct rtl8198c_port {
+ 	bool			offloaded;	/* bridge offload registered */
+ };
+ 
++/* All ports send through one ring.  A port with a slow link must not fill it,
++ * or it stops the others: 16 full frames are 1.9 ms at 100 Mbit/s, longer than
++ * one NAPI poll takes.  Two gigabit ports and three slow ones still fit into
++ * the ring together. */
++#define TX_QUOTA_1000		96
++#define TX_QUOTA_100		16
++#define TX_QUOTA_10		4
++
+ /* ===== L3 state =====
+  *
+  * One netif entry per VLAN: the switch looks the interface up by vid, and
+@@ -220,6 +228,7 @@ struct rtl8198c_tx_buf {
+ 	dma_addr_t dma[MAX_SKB_FRAGS + 1];
+ 	unsigned int len[MAX_SKB_FRAGS + 1];
+ 	unsigned int mapped;
++	u8 port;
+ };
+ 
+ struct rtl8198c_tx_chain;
+@@ -271,6 +280,8 @@ struct rtl8198c_eth {
+ 	u16 rx_bufsz;
+ 	int rx_head[RX_RINGS], tx_head[TX_RINGS], tx_tail[TX_RINGS];
+ 	u64 tx_ring_packets[TX_RINGS];
++	/* TX slots each port holds and may hold, over both rings, under tx_lock */
++	unsigned int tx_used[ETH_PORTS], tx_quota[ETH_PORTS];
+ 	u64 rx_vlan_tagged;		/* debug: frames the ASIC saw as tagged */
+ 	u64 rx_vlan_untagged;
+ 	u32 rx_vlan_last;		/* vid << 1 | tagged */
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c
+index b739262..bd5423e 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_dma.c
+@@ -533,6 +533,7 @@ netdev_tx_t rtl8198c_eth_start_xmit(struct sk_buff *skb, struct net_device *dev)
+ 	ph->ph_queueId = ring;
+ 	ph->ph_txPriority = ring ? 5 : 0;
+ 	eth->tx_buf[slot].skb = skb;
++	eth->tx_buf[slot].port = p->port;
+ 	eth->tx_head[ring] = next;
+ 	eth->tx_ring_packets[ring]++;
+ 	eth->tx_sg_packets += skb_is_nonlinear(skb);
+@@ -543,6 +544,9 @@ netdev_tx_t rtl8198c_eth_start_xmit(struct sk_buff *skb, struct net_device *dev)
+ 	WRITE_ONCE(eth->tx_ring[slot], desc | DESC_SWCORE_OWNED);
+ 	wmb();
+ 	cpu_w32(CPUICR, cpu_r32(CPUICR) | TXFD);
++	/* tx_clean() wakes the port again when its own frames have left */
++	if (++eth->tx_used[p->port] >= READ_ONCE(eth->tx_quota[p->port]))
++		netif_stop_queue(dev);
+ 	spin_unlock_irqrestore(&eth->tx_lock, flags);
+ 	return NETDEV_TX_OK;
+ 
+@@ -582,13 +586,15 @@ static void rtl8198c_tx_clean(struct rtl8198c_eth *eth)
+ 			tx_unmap(eth, buf);
+ 			dev_consume_skb_any(buf->skb);
+ 			buf->skb = NULL;
++			eth->tx_used[buf->port]--;
+ 			eth->tx_tail[r] = (idx + 1) & (TX_RING_SIZE - 1);
+ 			freed = true;
+ 		}
+ 	}
+ 	if (freed)
+ 		for (i = 0; i < ETH_PORTS; i++)
+-			if (eth->netdev[i] && netif_running(eth->netdev[i]))
++			if (eth->netdev[i] && netif_running(eth->netdev[i]) &&
++			    eth->tx_used[i] <= READ_ONCE(eth->tx_quota[i]) / 2)
+ 				netif_wake_queue(eth->netdev[i]);
+ 	spin_unlock_irqrestore(&eth->tx_lock, flags);
+ }
+@@ -947,6 +953,9 @@ static int rxstate_show(struct seq_file *s, void *unused)
+ 			   eth->tx_head[r], eth->tx_tail[r],
+ 			   (unsigned int)(offset / sizeof(u32)));
+ 	}
++	for (i = 0; i < ETH_PORTS; i++)
++		seq_printf(s, "txport%d used=%u quota=%u\n", i,
++			   READ_ONCE(eth->tx_used[i]), READ_ONCE(eth->tx_quota[i]));
+ 	seq_printf(s, "mbuf hw=%u\n", (unsigned int)
+ 		   ((cpu_r32(CPURMDCR0) - (u32)eth->mbuf_ring) / sizeof(u32)));
+ 	seq_printf(s, "vlan: tagged=%llu untagged=%llu last=%#x (vid %u %s)\n",
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_phy.c b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_phy.c
+index e1c0e57..72c4a8a 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_phy.c
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_phy.c
+@@ -6,6 +6,7 @@
+  * power/Green Ethernet, and the ethtool link settings.
+  */
+ #include "rtl8198c.h"
++#include <linux/bitfield.h>
+ #include <linux/iopoll.h>
+ 
+ /* ===== MDIO helpers ===== */
+@@ -569,18 +570,25 @@ static const struct file_operations green_fops = {
+  * port that is not admin-up keeps the state for its next open. */
+ void rtl8198c_link_update(struct rtl8198c_eth *eth)
+ {
++	static const u8 quota[] = { TX_QUOTA_10, TX_QUOTA_100, TX_QUOTA_1000,
++				    TX_QUOTA_1000 };
+ 	int i;
+ 
+ 	for (i = 0; i < ETH_PORTS; i++) {
+ 		struct net_device *dev = eth->netdev[i];
++		u32 psr;
+ 
+ 		/* NAPI can report link changes with all ports closed. */
+ 		if (!dev || !netif_running(dev))
+ 			continue;
+-		if (sys_r32(PSRP0 + i * 4) & PSRP_LINK_UP)
++		psr = sys_r32(PSRP0 + i * 4);
++		if (psr & PSRP_LINK_UP) {
++			WRITE_ONCE(eth->tx_quota[i],
++				   quota[FIELD_GET(PSRP_SPEED, psr)]);
+ 			netif_carrier_on(dev);
+-		else
++		} else {
+ 			netif_carrier_off(dev);
++		}
+ 	}
+ }
+ 
+diff --git a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_regs.h b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_regs.h
+index 02fa624..526a826 100644
+--- a/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_regs.h
++++ b/target/linux/realtek/files-6.18/drivers/net/ethernet/rtl8198c/rtl8198c_regs.h
+@@ -79,6 +79,7 @@
+  * all of them without an MDIO transaction. */
+ #define PSRP0			0xBB804128
+ #define PSRP_LINK_UP		BIT(4)
++#define PSRP_SPEED		GENMASK(1, 0)	/* 0: 10, 1: 100, 2: 1000 Mbit/s */
+ #define MACCR			0xBB804000
+ #define CSCR			0xBB804048
+ #define CSCR_ALLOW_L2_ERR	BIT(0)	/* allow frames with L2 CRC errors */
+diff --git a/target/linux/realtek/image/rtl8198c.mk b/target/linux/realtek/image/rtl8198c.mk
+index 353c3ec..775ce0f 100644
+--- a/target/linux/realtek/image/rtl8198c.mk
++++ b/target/linux/realtek/image/rtl8198c.mk
+@@ -43,6 +43,8 @@ define Device/mercury_gapm-7100e
+   $(Device/mercury_gapm-7100e-common)
+   DEVICE_PACKAGES += kmod-usb-xhci-realtek kmod-usb-storage kmod-fs-vfat kmod-fs-exfat
+   DEVICE_PACKAGES += kmod-gpio-button-hotplug htop tcpdump-mini iperf3 luci-app-adblock luci-proto-wireguard
++  DEVICE_PACKAGES += luci-app-statistics collectd-mod-cpu collectd-mod-memory collectd-mod-load \
++	collectd-mod-interface luci-app-nlbwmon
+   KERNEL_INSTALL := 1
+   KERNEL_INITRAMFS :=
+   IMAGES := sysupgrade.tar
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/hotplug.d/net/60-gapm-5g-check b/target/linux/realtek/rtl8198c/base-files/etc/hotplug.d/net/60-gapm-5g-check
+new file mode 100755
+index 0000000..32ec126
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/hotplug.d/net/60-gapm-5g-check
+@@ -0,0 +1,9 @@
++#!/bin/sh
++# Look once after each start of an access point whether its receiver works.
++[ "$ACTION" = add ] || exit 0
++[ "$(cat /tmp/sysinfo/board_name)" = mercury,gapm-7100e ] || exit 0
++case "$DEVICENAME" in
++phy*-ap0) ;;
++*) exit 0 ;;
++esac
++/usr/sbin/gapm-5g-check "$DEVICENAME" < /dev/null > /dev/null 2>&1 &
+diff --git a/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/92-gapm-statistics b/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/92-gapm-statistics
+new file mode 100644
+index 0000000..7ecceb0
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/etc/uci-defaults/92-gapm-statistics
+@@ -0,0 +1,7 @@
++# Statistics page: record every port and both radios, not only br-lan.
++# A choice made by the owner stays.
++[ "$(cat /tmp/sysinfo/board_name)" = mercury,gapm-7100e ] || exit 0
++[ "$(uci -q get luci_statistics.collectd_interface.Interfaces)" = br-lan ] || exit 0
++uci set luci_statistics.collectd_interface.Interfaces='br-lan eth0 eth1 eth2 eth3 eth4 phy0-ap0 phy1-ap0'
++uci commit luci_statistics
++exit 0
+diff --git a/target/linux/realtek/rtl8198c/base-files/usr/libexec/platform/packet-steering.sh b/target/linux/realtek/rtl8198c/base-files/usr/libexec/platform/packet-steering.sh
+new file mode 100755
+index 0000000..d8df3cd
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/usr/libexec/platform/packet-steering.sh
+@@ -0,0 +1,27 @@
++#!/bin/sh
++# Copyright (C) 2026 Dongwon Shin
++# Written with AI assistance: code by Claude (Anthropic).
++#
++# Called by /etc/init.d/packet_steering in place of the general script.
++# With two cores on the GAPM-7100E the wired ports get the second core, interrupt
++# and receive work. The radios stay on the first, where all interrupts start. Measured on 2026-12-30: wired
++# traffic then no longer delays the Wi-Fi. With one core nothing changes.
++
++flows=$(uci -q get "network.@globals[0].steering_flows")
++[ "${flows:-0}" -gt 0 ] && set -- -l "$flows" "$1"
++/usr/libexec/network/packet-steering.uc "$@"
++
++for mode in "$@"; do :; done			# the last argument
++[ "$(cat /tmp/sysinfo/board_name)" = mercury,gapm-7100e ] || exit 0
++[ "$(grep -c ^processor /proc/cpuinfo)" = 2 ] || exit 0
++
++irq=$(sed -n 's/^ *\([0-9]*\):.* rtl8198c-eth$/\1/p' /proc/interrupts)
++[ -n "$irq" ] || exit 0
++if [ "$mode" = 0 ]; then
++	echo 1 > "/proc/irq/$irq/smp_affinity"
++	exit 0
++fi
++echo 2 > "/proc/irq/$irq/smp_affinity" || exit 0
++for q in /sys/class/net/eth[0-4]/queues/rx-*/rps_cpus; do
++	echo 0 > "$q"
++done
+diff --git a/target/linux/realtek/rtl8198c/base-files/usr/sbin/gapm-5g-check b/target/linux/realtek/rtl8198c/base-files/usr/sbin/gapm-5g-check
+new file mode 100755
+index 0000000..165f64f
+--- /dev/null
++++ b/target/linux/realtek/rtl8198c/base-files/usr/sbin/gapm-5g-check
+@@ -0,0 +1,97 @@
++#!/bin/sh
++# Copyright (C) 2026 Dongwon Shin
++# Written with AI assistance: code by Claude (Anthropic).
++#
++# GAPM-7100E: sometimes the 5 GHz receiver is deaf after a start. The access
++# point is on, but nearly every signal it detects is a false alarm and no device
++# can join. Restarting the radio helped the one time it was seen at 40 MHz. This looks at the receiver
++# after each start of the access point and does that, three times at most.
++# A quiet place without signals gives no verdict and changes nothing.
++#
++# usage: gapm-5g-check INTERFACE    (started by /etc/hotplug.d/net)
++
++dev=$1
++[ -n "$dev" ] || exit 1
++phy=$(cat "$ROOT/sys/class/net/$dev/phy80211/name" 2>/dev/null)
++info=$ROOT/sys/kernel/debug/ieee80211/$phy/rtw88/phy_info
++tries=$ROOT/var/run/gapm-5g-check.tries
++lock=$ROOT/var/run/gapm-5g-check.lock
++MAX=3
++say() { logger -t gapm-5g-check "$*"; }
++
++[ -n "$phy" ] && [ -r "$info" ] || exit 0	# not the 5 GHz radio
++
++# prints: detected false good
++# The driver counts anew every two seconds.
++sample() {
++	awk -F= '
++	function part(s, n,   a) { gsub(/[()]/, "", s); split(s, a, ","); return a[n] + 0 }
++	/ CCA \(/         { cca = part($2, 3) }
++	/ False Alarm \(/ { fa = part($2, 3) }
++	/ (OFDM|HT|VHT) cnt \(/ { ok += part($2, 1) }
++	END { print cca + 0, fa + 0, ok + 0 }' "$info" 2>/dev/null
++}
++
++# the name of the radio in the settings, for wifi down and wifi up
++radio() {
++	local r
++	for r in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
++		ubus call network.wireless status "{\"device\":\"$r\"}" 2>/dev/null |
++			jsonfilter -q -e "@['$r'].interfaces[*].ifname" | grep -qx "$dev" && { echo "$r"; return; }
++	done
++}
++
++# prints: hears, deaf or unclear
++verdict() {
++	local i=0 bad=0 good=0 last=
++	while [ $i -lt 20 ]; do
++		sleep 3
++		i=$((i + 1))
++		[ -d "$ROOT/sys/class/net/$dev" ] || { echo gone; return; }
++		set -- $(sample)
++		# the same numbers again are not a new look
++		[ "$*" != "$last" ] || continue
++		last=$*
++		if [ "${1:-0}" -ge 1000 ] && [ $(($2 * 100)) -ge $(($1 * 95)) ] && [ $(($3 * 20)) -le "$2" ]; then
++			bad=$((bad + 1))
++		else
++			bad=0
++			[ "${3:-0}" -ge 50 ] && [ $(($3 * 2)) -ge "$2" ] && good=$((good + 1))
++		fi
++		[ $bad -lt 6 ] || { echo "deaf $last"; return; }
++		[ $good -lt 3 ] || { echo hears; return; }
++	done
++	echo unclear
++}
++
++# one check at a time
++exec 9> "$lock" || exit 0
++flock -n 9 || exit 0
++
++sleep 10
++v=$(verdict)
++n=$(cat "$tries" 2>/dev/null)
++n=${n:-0}
++case ${v%% *} in
++hears)
++	[ "$n" = 0 ] || say "5 GHz hears again after $n restart(s) of the radio"
++	rm -f "$tries"
++	;;
++deaf)
++	set -- ${v#* }
++	if [ "$n" -ge $MAX ]; then
++		say "5 GHz is still deaf after $n restarts of the radio, giving up until the next start of the router"
++		exit 0
++	fi
++	r=$(radio)
++	[ -n "$r" ] || { say "5 GHz is deaf, but its radio was not found in the settings"; exit 0; }
++	# without a count there is no limit, so no restart
++	echo $((n + 1)) > "$tries" || exit 0
++	say "5 GHz is deaf ($2 of $1 signals false, $3 good), restart $((n + 1)) of $MAX"
++	# "up" switches the radio off first. The new interface starts the next check,
++	# which needs the lock. Nothing to do if the owner has just switched it off.
++	exec 9>&-
++	[ -d "$ROOT/sys/class/net/$dev" ] && wifi up "$r"
++	;;
++esac
++exit 0
+diff --git a/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache b/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache
+index 2d7d5f3..0ebad8b 100755
+--- a/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache
++++ b/target/linux/realtek/rtl8198c/base-files/usr/sbin/l2-cache
+@@ -47,6 +47,8 @@ reachable() {
+ 	config=$(uci -q -X show network) || return 1
+ 	for relay in $(echo "$config" | sed -n "s/^network\.\([^.]*\)\.proto='relay'$/\1/p"); do
+ 		members=$(uci -q get "network.$relay.network")
++		# as a main router the relay stays in the settings, but switched off
++		[ "$(uci -q get "network.$relay.disabled")" != 1 ] || continue
+ 		case " $members " in *" lan "*) ;; *) continue;; esac
+ 		bridged=1
+ 		# In relay mode the home router is on the DHCP uplink.

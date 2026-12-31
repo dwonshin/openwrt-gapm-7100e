@@ -11,6 +11,8 @@ Since `test-2026-12-28`: Codex wrote the memory handling of the wired driver, th
 
 Since `test-2026-12-30`: Claude wrote the support for the second core and the smaller Wi-Fi buffers, except for the locks and kernel parts marked otherwise in the patches; Codex reviewed both, Pickle (another AI) reviewed the code for the second core. The limit for the send queue comes from OpenWrt pull request 25733, which was still open.
 
+Since `test-2026-12-31`: Claude wrote the shares of the send queue, the 5 GHz check, the scripts for hardware NAT and `router-mode` and the kernel fix for old instructions; Codex reviewed them. The hardware NAT itself is in the driver by Tan Li Boon.
+
 After those reviews the tools were changed so that they fit any GAPM-7100E, not one router. These changes passed the simulations but were not reviewed again and not run on hardware.
 
 The base is OpenWrt with the RTL8198C port by undisputed-seraphim (Tan Li Boon). Parts that come from OpenWrt, the Linux kernel or Realtek's drivers keep their own authors and licences.
